@@ -79,7 +79,8 @@ async function init() {
   rockMesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 270);
   function writeRock(id) {
     const r = rockField.rocks[id]; dummy.position.set(r.x, r.y, r.z);
-    dummy.scale.set(r.r, r.r * r.stretch * .7, r.r * .85); dummy.rotation.set(r.rx, r.ry, r.rz);
+    dummy.scale.set(r.r, r.r * r.stretch * .7, r.r * .85); if (r.kind === 'large') dummy.rotation.set(r.rx, r.ry, r.rz);
+    else dummy.quaternion.set(r.qx, r.qy, r.qz, r.qw);
     dummy.updateMatrix(); rockMesh.setMatrixAt(id, dummy.matrix);
   }
   rockField.rocks.forEach(r => writeRock(r.id)); scene.add(rockMesh);

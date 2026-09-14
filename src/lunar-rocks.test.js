@@ -95,3 +95,53 @@ test('backing away does not re-launch a rock; sizes have distinct responses', ()
   f.resolveContact(s, f.rocks[0], dt); assert.equal(f.hits, 0);
   assert.equal(rockKind(.5), 'small'); assert.equal(rockKind(.9), 'medium'); assert.equal(rockKind(1.5), 'large');
 });
+
+test('a separating or co-moving rock receives no extra impact even after the cooldown', () => {
+  const { s, f, r } = setup(.5); s.z = r.z + r.r + 1.2; s.speed = 3;
+  for (const velocity of [-3, -5]) {
+    r.vz = velocity; f.time += 1; const before = {...r};
+    f.resolveContact(s, r, dt);
+    assert.equal(f.hits, 0); assert.equal(r.vz, before.vz); assert.equal(r.vy, 0); assert.equal(r.sy, 0);
+  }
+});
+test('centered hits have no arbitrary yaw spin, and glancing hits rotate in opposite directions', () => {
+  function impact(x) {
+    const f = new RockField([{x:0,z:0,r:.3}],()=>0), r=f.rocks[0];
+    const s={...createState(),x,z:1.1,y:1.06,speed:5}; f.resolveContact(s,r,dt); return r;
+  }
+  assert.equal(impact(0).sy, 0);
+  assert.ok(impact(-.6).sy * impact(.6).sy < 0);
+  assert.ok(Math.abs(impact(-.6).sy) > .1);
+  for(const x of [-.6,0,.6]) { const r=impact(x); assert.ok(Math.hypot(r.sx,r.sy,r.sz)<=3.5); }
+});
+test('free flight preserves angular momentum and uses a normalized continuous orientation', () => {
+  const f=new RockField([{x:0,z:0,r:.3}],()=>0),r=f.rocks[0],s=createState();
+  r.y=20; r.vx=2; r.sx=1; r.sy=.7; r.sz=-.4; f.activate(r);
+  for(let i=0;i<90;i++) f.step(dt,s);
+  assert.equal(r.vx,2); assert.equal(r.sx,1); assert.equal(r.sy,.7); assert.equal(r.sz,-.4);
+  assert.ok(Math.abs(Math.hypot(r.qx,r.qy,r.qz,r.qw)-1)<1e-12);
+  assert.ok(r.y>18); assert.ok(r.active, 'distance alone must not snap a flying rock to ground');
+});
+test('ground contact dissipates energy, reduces slip and settles with similar results across time steps', () => {
+  function simulate(step) {
+    const f=new RockField([{x:0,z:0,r:.5}],()=>0),r=f.rocks[0]; r.vx=3; f.activate(r);
+    const radius=r.r*.65;
+    const energy=()=>.5*(r.vx*r.vx+r.vz*r.vz+.4*radius*radius*(r.sx*r.sx+r.sy*r.sy+r.sz*r.sz));
+    let previous=energy();
+    for(let i=0;i<8/step;i++) {
+      f.step(step,{x:0,z:0}); const current=energy(); assert.ok(current<=previous+1e-9); previous=current;
+    }
+    assert.equal(r.active,false); return r.x;
+  }
+  const fine=simulate(1/180), normal=simulate(1/90), coarse=simulate(1/60);
+  assert.ok(Math.abs(fine-normal)<.05); assert.ok(Math.abs(fine-coarse)<.08);
+});
+test('a fast centered hit no longer causes multiple free-flight revolutions', () => {
+  const f=new RockField([{x:0,z:0,r:.25}],()=>0),r=f.rocks[0],s={...createState(),x:0,z:1.45,y:1.06,speed:7.1};
+  f.resolveContact(s,r,dt); let flightAngle=0;
+  while(r.active && r.y>=.25*.24) {
+    flightAngle+=Math.hypot(r.sx,r.sy,r.sz)*dt; f.step(dt,s);
+    if(r.y===.25*.24)break;
+  }
+  assert.ok(flightAngle<Math.PI, 'a head-on impact should tumble less than half a turn in flight');
+});
