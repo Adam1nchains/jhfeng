@@ -112,3 +112,10 @@ export function createRockGeometry(detail = 2) {
   rockGeo.computeVertexNormals();
   return rockGeo;
 }
+
+// Synchronous entry for tests and the proximity fallback.
+export function finishModel(stages) {
+  let result;
+  do { result = stages.next(); } while (!result.done);
+  return result.value;
+}

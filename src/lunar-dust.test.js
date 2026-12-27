@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import { DustField } from './lunar-dust.js';
+import { createTracks } from './lunar-tracks.js';
 const step = 1 / 90;
 const rover = { x: 0, z: 0, y: 1.06, yaw: 0, speed: 4 };
 function run(f, s, seconds) { for (let t = 0; t < seconds; t += step) f.step(step, s); }
@@ -25,4 +27,22 @@ test('idle or airborne rovers emit nothing; reset clears existing trails', () =>
   run(f, { ...rover, speed: .1 }, 2); assert.equal(active(f).length, 0);
   run(f, { ...rover, y: 4 }, 2); assert.equal(active(f).length, 0);
   run(f, rover, 1); assert.ok(active(f).length); f.clear(); assert.equal(active(f).length, 0);
+});
+test('dust and tracks both stop when the same wheel loses contact', () => {
+  const flat = () => 0, dust = new DustField(flat, () => .5), tracks = createTracks(new THREE.Scene(), flat);
+  const s = { ...rover, y: 1.55, roll: 0, pitch: 0 };
+  dust.setBudget(56);
+  function drive() {
+    for (let i = 0; i < 90; i++) {
+      s.z -= s.speed * step;
+      dust.step(step, s); tracks.markTracks(s);
+    }
+  }
+  drive();
+  assert.equal(active(dust).length, 0); assert.equal(tracks.mesh.count, 0);
+  s.y = 1.4; s.roll = .18;
+  drive();
+  assert.ok(active(dust).length && active(dust).every(p => p.x < 0));
+  assert.ok(tracks.mesh.count > 0);
+  for (let i = 0; i < tracks.mesh.count; i++) assert.ok(tracks.mesh.instanceMatrix.array[i * 16 + 12] < 0);
 });

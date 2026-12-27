@@ -1,9 +1,10 @@
 import * as THREE from 'three';
-import { batchParts } from './lunar-visuals.js';
+import { batchParts, finishModel } from './lunar-visuals.js';
+import { GRAVITY, ROVER_RADIUS } from './lunar-constants.js';
 
 // One tied bouquet, not a particle system. SI units; an approximate rigid body.
 export const BOUQUET_MASS = .45;
-const GRAVITY = 1.62, ROVER_MASS = 350;
+const ROVER_MASS = 350, MIN_PUSH = .035;
 export const BOUQUET_HULL = [
   { x: 0, y: 0, z: -.30, r: .045 },
   { x: 0, y: 0, z: -.13, r: .075 },
@@ -18,7 +19,7 @@ export class BouquetBody {
     this.position = new THREE.Vector3(x, 0, z);
     this.quaternion = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
     this.velocity = new THREE.Vector3(); this.spin = new THREE.Vector3();
-    this.active = true; this.restTime = 0; this.hits = 0;
+    this.active = true; this.restTime = 0; this.hits = 0; this.contactGap = Infinity;
     this.collider = { x, z, r: .46, bouquet: true };
     this.projectGround(); this.syncCollider();
   }
@@ -52,29 +53,45 @@ export class BouquetBody {
   }
   resolveContact(rover, object) {
     if (object !== this.collider) return false;
-    if (Math.hypot(rover.x - this.position.x, rover.z - this.position.z) > 1.8) return true;
+    // A parked rover may still overlap the soft hull when wedged against a rock.
+    if (!this.active && Math.abs(rover.speed) < MIN_PUSH) return true;
+    if (Math.hypot(rover.x - this.position.x, rover.z - this.position.z) > ROVER_RADIUS + object.r) return true;
     if (rover.y - this.heightAt(rover.x, rover.z) > 2.5) return true;
     const forward = new THREE.Vector3(-Math.sin(rover.yaw), 0, -Math.cos(rover.yaw));
     const speed = forward.clone().multiplyScalar(rover.speed);
+    const start = this.position.clone();
     for (const p of this.points()) {
       if (p.center.y - p.r > rover.y + .55) continue;
-      const dx = p.center.x - rover.x, dz = p.center.z - rover.z, d = Math.hypot(dx, dz), reach = 1.25 + p.r;
+      // Carry forward separation already applied to other spheres of this rigid hull.
+      p.center.sub(start).add(this.position);
+      const dx = p.center.x - rover.x, dz = p.center.z - rover.z, d = Math.hypot(dx, dz), reach = ROVER_RADIUS + p.r;
       if (d >= reach) continue;
       const nx = d > .001 ? dx / d : forward.x, nz = d > .001 ? dz / d : forward.z;
+      const approach = speed.x * nx + speed.z * nz;
+      if (!this.active && approach < MIN_PUSH) continue;
       // A shallow upward contact normal approximates the rounded wheel/tread edge.
       const normal = new THREE.Vector3(nx, .14, nz).normalize();
-      const arm = p.center.clone().sub(this.position).addScaledVector(normal, -p.r);
+      const arm = p.center.sub(this.position).addScaledVector(normal, -p.r);
       const j = this.contact(normal, arm, speed, .08, .32);
       this.position.x += nx * (reach - d); this.position.z += nz * (reach - d);
-      if (j > 0) { rover.speed -= j * normal.dot(forward) / ROVER_MASS; this.hits++; }
-      this.wake();
+      if (j > 0 && approach >= MIN_PUSH) {
+        rover.speed -= j * normal.dot(forward) / ROVER_MASS;
+        if (!this.active || this.contactGap > .12) this.hits++;
+        this.contactGap = 0;
+        if (!this.active) this.wake();
+      }
     }
     this.syncCollider(); return true;
   }
-  step(dt, obstacles = []) {
-    // A moved host rock can wake the bouquet; stationary scenery costs no contact solving.
-    if (!this.active && !obstacles.some(o => o.active && Math.hypot(o.x - this.position.x, o.z - this.position.z) < o.r + .5)) return;
-    this.active = true;
+  step(dt, obstacles = [], field) {
+    if (!this.active) {
+      // While asleep query only moving rocks. A broad-phase near miss must not wake it.
+      const touches = o => o.active && Math.hypot(o.x - this.position.x, o.z - this.position.z) < o.r + this.collider.r &&
+        this.points().some(p => Math.hypot(o.x - p.center.x, o.z - p.center.z) < o.r + p.r - .001);
+      if (!(field ? field.someMoving(touches) : obstacles.some(touches))) return;
+      this.wake();
+    }
+    this.contactGap += dt;
     this.velocity.y -= GRAVITY * dt;
     this.position.addScaledVector(this.velocity, dt);
     const rotation = this.spin.length() * dt;
@@ -116,7 +133,10 @@ export class BouquetBody {
   }
 }
 
-export function createBouquet(suit, heightAt) {
+export function createBouquet(...args) {
+  return finishModel(buildBouquet(...args));
+}
+export function* buildBouquet(suit, heightAt) {
   const group = new THREE.Group(); group.name = 'quiet-roses';
   const red = new THREE.MeshStandardMaterial({ color: 0x842337, roughness: .88, side: THREE.DoubleSide });
   const green = new THREE.MeshStandardMaterial({ color: 0x384c2d, roughness: .94, side: THREE.DoubleSide });
@@ -124,6 +144,7 @@ export function createBouquet(suit, heightAt) {
   function part(geo, mat, p) { const m = new THREE.Mesh(geo, mat); m.position.set(...p); m.castShadow = m.receiveShadow = true; group.add(m); return m; }
   const roses = [[-.105, 0, .11], [.10, .005, .14], [0, .04, .245], [-.04, .07, .13], [.045, -.025, .22]];
   for (let k = 0; k < roses.length; k++) {
+    yield;
     const p = new THREE.Vector3(...roses[k]);
     const stem = new THREE.CatmullRomCurve3([new THREE.Vector3((k - 2) * .008, -.015, -.33 + k * .008), new THREE.Vector3(0, 0, -.08), p]);
     part(new THREE.TubeGeometry(stem, 8, .007, 5, false), green, [0, 0, 0]);
@@ -156,7 +177,9 @@ export function createBouquet(suit, heightAt) {
     const bow = part(new THREE.TorusGeometry(.028, .007, 4, 12), ribbon, [side * .035, .018, -.115]);
     bow.scale.set(1.35, .6, 1); bow.rotation.x = Math.PI / 2; bow.rotation.y = side * .35;
   }
+  yield;
   batchParts(group);
+  yield;
   const location = suit.group.localToWorld(new THREE.Vector3(.85, 0, .80));
   const body = new BouquetBody(location.x, location.z, Math.atan2(suit.away.x, suit.away.z) - .45, heightAt);
   // Sample the visible geometry's convex extremes once, so resting contact follows
@@ -168,6 +191,7 @@ export function createBouquet(suit, heightAt) {
   }
   const support = new Set();
   for (let i = 0; i < 64; i++) {
+    if (i % 16 === 0) yield;
     const y = 1 - 2 * i / 63, angle = i * 2.3999632297, r = Math.sqrt(1 - y * y);
     const direction = new THREE.Vector3(Math.cos(angle) * r, y, Math.sin(angle) * r);
     let best = vertices[0], dot = -Infinity;

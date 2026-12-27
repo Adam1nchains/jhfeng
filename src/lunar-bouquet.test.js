@@ -5,7 +5,8 @@ import { BouquetBody, createBouquet, BOUQUET_MASS } from './lunar-bouquet.js';
 import { createHiddenSuit, SUIT_ROCK_INDEX } from './lunar-suit.js';
 import { createRockGeometry } from './lunar-visuals.js';
 import { RockField } from './lunar-rocks.js';
-import { ROCKS, START, heightAt, createState, stepDrive } from './lunar-physics.js';
+import { ROCKS, START, heightAt, createState, createCollisionWorld, stepDrive } from './lunar-physics.js';
+import { RIDE_HEIGHT, ROVER_RADIUS } from './lunar-constants.js';
 const flat = () => 0;
 function settle(body, obstacles = [], seconds = 20) { for (let i = 0; i < seconds * 90; i++) body.step(1 / 90, obstacles); }
 function grounded(body) { for (const p of body.groundPoints()) assert.ok(p.center.y - p.r >= body.heightAt(p.center.x, p.center.z) - 1e-6); }
@@ -52,6 +53,41 @@ test('actual driving displaces the bouquet and clears its old position', () => {
   for(let i=0;i<450;i++){stepDrive(rover,{forward:true},1/90,[b.collider],resolver); b.step(1/90);}
   assert.ok(rover.z<38); assert.ok(b.hits>0); assert.ok(Math.hypot(b.collider.x,b.collider.z-40)>.5);
   assert.equal(b.collider.x,b.position.x); assert.equal(b.collider.z,b.position.z);
+});
+test('a pinned bouquet sleeps during sustained contact and reacts again to a new impact', () => {
+  const field = new RockField(ROCKS, heightAt), dt = 1 / 90;
+  const suit = createHiddenSuit(field.rocks[SUIT_ROCK_INDEX], createRockGeometry(), heightAt, START);
+  const b = createBouquet(suit, heightAt).body;
+  const { collisionObjects, contactResolver } = createCollisionWorld(field, suit.colliders, b);
+  settle(b, collisionObjects);
+  const s = { ...createState(), x: b.position.x, z: b.position.z - 4, yaw: Math.PI, speed: 4 };
+  s.y = heightAt(s.x, s.z) + RIDE_HEIGHT;
+  function drive(input, ticks) {
+    for (let i = 0; i < ticks; i++) {
+      stepDrive(s, input, dt, collisionObjects, contactResolver); field.step(dt, s);
+      if (field.movingCount || b.active) b.step(dt, collisionObjects, field);
+    }
+  }
+  drive({ forward: true }, 450);
+  assert.equal(b.hits, 1); assert.equal(b.active, false);
+  const rest = b.position.clone();
+  drive({ brake: true }, 180); drive({}, 180);
+  assert.equal(s.speed, 0); assert.equal(b.active, false); assert.equal(b.hits, 1);
+  assert.deepEqual(b.position, rest);
+  const x = rest.x + ROVER_RADIUS;
+  b.resolveContact({ x, z: rest.z, y: heightAt(x, rest.z) + RIDE_HEIGHT, yaw: Math.PI / 2, speed: 5 }, b.collider);
+  assert.equal(b.active, true); assert.equal(b.hits, 2);
+  for (let i = 0; i < 15; i++) b.step(dt, collisionObjects, field);
+  assert.ok(b.position.distanceTo(rest) > .001);
+});
+test('a sleeping bouquet ignores static scenery and near misses but responds to a moving stone', () => {
+  const field = new RockField([{ x: -.7, z: 0, r: .3 }], flat), b = new BouquetBody(0, 0, 0, flat);
+  settle(b); assert.equal(b.active, false);
+  const stone = field.rocks[0]; stone.vx = .4; field.activate(stone);
+  const untouched = { get x() { throw new Error('static scenery was scanned'); }, active: true };
+  b.step(1 / 90, [untouched, stone], field); assert.equal(b.active, false);
+  stone.x = -.3;
+  b.step(1 / 90, [stone], field); assert.equal(b.active, true); assert.ok(b.velocity.x > 0);
 });
 test('five roses remain lightweight, beside the suit, grounded and hidden from the front', () => {
   const field=new RockField(ROCKS,heightAt), rock=field.rocks[SUIT_ROCK_INDEX], geo=createRockGeometry();

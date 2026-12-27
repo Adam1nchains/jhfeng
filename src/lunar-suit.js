@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { batchParts } from './lunar-visuals.js';
+import { batchParts, finishModel } from './lunar-visuals.js';
 
 // An unmarked location, away from both the landing apron and mission corridor.
 export const SUIT_ROCK_INDEX = 241;
-export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
+export function createHiddenSuit(...args) {
+  return finishModel(buildHiddenSuit(...args));
+}
+export function* buildHiddenSuit(rock, rockGeometry, heightAt, approach) {
   const group = new THREE.Group(); group.name = 'quiet-suit'; group.scale.setScalar(.94);
   const cloth = new THREE.MeshStandardMaterial({ color: 0xc4c1b5, roughness: .91 });
   const trim = new THREE.MeshStandardMaterial({ color: 0x85847c, roughness: .96 });
@@ -53,6 +56,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
     const m = mesh(new THREE.TorusGeometry(radius, thickness, 5, 16), mat, p);
     m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(...axis).normalize());
   }
+  yield;
   // Pelvis on the ground; the upper body leans back, legs loosely extended.
   ball([0, .25, .04], [.32, .27, .27]);
   const chest = ball([0, .77, -.075], [.335, .405, .245]); chest.rotation.x = -.20;
@@ -63,6 +67,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
   band([0, 1.08, -.19], [0, 1, -.2], .18, .041, seals);
   band([0, 1.10, -.19], [0, 1, -.2], .215, .026);
   ball([0, 1.32, -.245], [.305, .30, .29]);
+  yield;
   // Opaque curved glass. There is no face, transparent layer, or interior model.
   mesh(new THREE.SphereGeometry(1, 24, 14, Math.PI * .16, Math.PI * .68, .60, 1.55), visor,
     [0, 1.32, -.231], [.311, .304, .297]);
@@ -82,6 +87,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
     piping([[side * .19, 1.06, .075], [side * .255, .96, .10], [side * .27, .85, .095]], .008);
     piping([[side * .25, .64, .09], [side * .22, .54, .14], [side * .13, .48, .21]], .007);
   }
+  yield;
   const leftElbow = [-.43, .69, .24], rightElbow = [.42, .66, .36];
   limb([-.31, .95, -.07], leftElbow, .135);
   limb([.31, .95, -.07], rightElbow, .135);
@@ -92,6 +98,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
   band([.14, .825, .24], [.63, .15, 0], .094, .024, seals);
   band([-.13, .823, .432], [-.61, .18, .08], .094, .024, seals);
   for (const [side, y, z] of [[1, .85, .24], [-1, .86, .445]]) {
+    yield;
     ball([side * .24, y, z], [.096, .078, .086], trim);
     ball([side * .24, y, z + .078], [.068, .060, .018], cloth);
     for (let i = 0; i < 4; i++) {
@@ -107,6 +114,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
   padded([0, .96, .204], [.15, .087, .012], trim);
   for (const x of [-.035, .035]) box([x, .96, .215], [.019, .032, .012], seals);
   for (const x of [-.077, .077]) for (const y of [.913, 1.007]) ball([x, y, .202], [.008, .008, .008], trim);
+  yield;
   for (const x of [-.16, .16]) {
     const port = mesh(new THREE.CylinderGeometry(.036, .039, .022, 12), seals, [x, .56, .18]); port.rotation.x = Math.PI / 2;
     band([x, .56, .196], [0, 0, 1], .025, .007, trim);
@@ -117,6 +125,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
     { hip: [.17, .27, .10], knee: [.25, .26, .72], ankle: [.30, .14, 1.25], foot: [.32, .14, 1.39], angle: .13 }
   ];
   for (const l of legs) {
+    yield;
     limb(l.hip, l.knee, .155); ball(l.knee, [.16, .15, .17]); limb(l.knee, l.ankle, .132);
     const kneePad = padded([l.knee[0], l.knee[1] + .11, l.knee[2]], [.23, .055, .25], trim); kneePad.rotation.x = .15;
     for (const side of [-1, 1]) piping([[l.knee[0] + side * .085, l.knee[1] + .15, l.knee[2] - .07], [l.knee[0] + side * .09, l.knee[1] + .14, l.knee[2] + .07]], .005, cloth);
@@ -129,6 +138,7 @@ export function createHiddenSuit(rock, rockGeometry, heightAt, approach) {
     }
     piping([[l.foot[0] - .11, .12, l.foot[2] + .12], [l.foot[0], .14, l.foot[2] + .23], [l.foot[0] + .11, .12, l.foot[2] + .12]], .012, seals);
   }
+  yield;
   batchParts(group);
 
   const away = new THREE.Vector3(rock.x - approach.x, 0, rock.z - approach.z).normalize();

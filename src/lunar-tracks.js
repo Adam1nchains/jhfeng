@@ -1,10 +1,9 @@
 import * as THREE from 'three';
-import { seededRandom, WHEELS } from './lunar-physics.js';
+import { contacts, seededRandom } from './lunar-physics.js';
+import { WHEEL_RADIUS, TREAD_WIDTH as WIDTH, GROUSERS, trailingAxle } from './lunar-constants.js';
 
-const CAPACITY = 1800, WIDTH = .36;
-// Two tread bars per strip, matching the 16 grousers on a 44 cm radius wheel.
-const LENGTH = 2 * (2 * Math.PI * .44 / 16);
-const AXLE = Math.max(...WHEELS.map(p => Math.abs(p.z)));
+const CAPACITY = 1800;
+const LENGTH = 2 * (2 * Math.PI * WHEEL_RADIUS / GROUSERS);
 
 function treadTexture() {
   const size = 96, pixels = new Uint8Array(size * size * 4), random = seededRandom(681);
@@ -32,7 +31,7 @@ export function createTracks(scene, heightAt) {
   const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), material, CAPACITY);
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   mesh.count = 0; mesh.frustumCulled = false; scene.add(mesh);
-  const paths = WHEELS.filter(p => p.z === 0).map(p => ({ side: p.x, ready: false, x: 0, y: 0, z: 0 }));
+  const paths = trailingAxle(1).map(() => ({ ready: false, x: 0, y: 0, z: 0 }));
   const matrix = new THREE.Matrix4();
   let next = 0, direction = 0;
 
@@ -87,13 +86,10 @@ export function createTracks(scene, heightAt) {
     if (!s.speed) return;
     const travel = Math.sign(s.speed);
     if (travel !== direction) { reset(); direction = travel; }
-    const sin = Math.sin(s.yaw), cos = Math.cos(s.yaw), axle = direction * AXLE;
-    const rollHeight = Math.sin(s.roll) * Math.cos(s.pitch), pitchHeight = Math.sin(s.pitch);
-    for (const p of paths) {
-      const x = s.x + p.side * cos + axle * sin, z = s.z - p.side * sin + axle * cos;
-      const y = heightAt(x, z);
-      // Do not paint while even a fully extended suspension cannot reach the surface.
-      if (s.y + p.side * rollHeight - axle * pitchHeight - y > 1.46) { p.ready = false; continue; }
+    const axle = trailingAxle(direction), wheels = contacts(s, heightAt);
+    for (let i = 0; i < paths.length; i++) {
+      const p = paths[i], { x, y, z, grounded } = wheels[axle[i]];
+      if (!grounded) { p.ready = false; continue; }
       const length = Math.hypot(x - p.x, y - p.y, z - p.z);
       if (!p.ready || length > LENGTH + .32) {
         p.ready = true; p.x = x; p.y = y; p.z = z;

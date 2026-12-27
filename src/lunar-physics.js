@@ -1,5 +1,10 @@
-// Bounded, deliberately assisted driving model for the first playable prototype.
-// Suspension/traction are simplified; this is not an engineering simulation.
+import {
+  GRAVITY, ROVER_RADIUS, RIDE_HEIGHT, WHEEL_RADIUS, WHEELBASE, TRACK_WIDTH, WHEELS, FRONT, REAR
+} from './lunar-constants.js';
+
+export { WHEELS };
+
+// Bounded, deliberately assisted driving model with simplified suspension and traction.
 export const SIZE = 320;
 export const LIMIT = 143;
 export const START = { x: 0, z: 48, yaw: 0 };
@@ -59,18 +64,68 @@ for (let i = 0; i < 360; i++) {
     || Math.hypot(x - BASE.x, z - BASE.z) < 8 || Math.hypot(x - TARGET.x, z - TARGET.z) < 8) continue;
   ROCKS.push({ x, z, r, rotation: rng() * Math.PI * 2, stretch: .65 + rng() * .65 });
 }
-export const OBSTACLES = [...ROCKS, { ...BASE, r: 3.6 }, { ...TARGET, r: 1.3 }];
-export const WHEELS = [-1.03, 1.03].flatMap(x => [-1.2, 0, 1.2].map(z => ({ x, z })));
-export function contacts(s) {
+const LANDMARKS = [{ ...BASE, r: 3.6 }, { ...TARGET, r: 1.3 }];
+
+// Retain references to the moving bodies when the optional scenery becomes ready.
+export function createCollisionWorld(rockField, suitColliders = [], bouquet = null) {
+  const collisionObjects = [...rockField.rocks, ...LANDMARKS, ...suitColliders];
+  if (bouquet) collisionObjects.push(bouquet.collider);
+  const contactResolver = {
+    // A true result means the body owns its response, including a miss or cooldown.
+    resolveContact(rover, object, dt) {
+      if (object === bouquet?.collider) return bouquet.resolveContact(rover, object);
+      if (object.kind) return rockField.resolveContact(rover, object, dt);
+      return false;
+    }
+  };
+  return { collisionObjects, contactResolver };
+}
+
+// A separate interpolated display state gets its own scratch space. Sampling
+// depends only on the footprint, while the suspension also depends on attitude.
+const footprints = new WeakMap();
+function sampleGround(s, ground) {
+  let sample = footprints.get(s);
+  if (!sample) {
+    sample = { wheels: WHEELS.map(() => ({ x: 0, y: 0, z: 0, suspensionY: 0, grounded: false })) };
+    footprints.set(s, sample);
+  }
+  if (sample.ground === ground && sample.x === s.x && sample.z === s.z && sample.yaw === s.yaw) return sample;
+  sample.ground = ground; sample.x = s.x; sample.z = s.z; sample.yaw = s.yaw;
+  sample.y = NaN; // Recompute suspension on the next contact query.
   const c = Math.cos(s.yaw), n = Math.sin(s.yaw);
-  return WHEELS.map(p => heightAt(s.x + c * p.x + n * p.z, s.z - n * p.x + c * p.z));
+  for (let i = 0; i < WHEELS.length; i++) {
+    const wheel = sample.wheels[i], p = WHEELS[i];
+    wheel.x = s.x + c * p.x + n * p.z;
+    wheel.z = s.z - n * p.x + c * p.z;
+    wheel.y = ground(wheel.x, wheel.z);
+  }
+  return sample;
+}
+
+const MAX_DROP = 1, MIN_DROP = .32, CONTACT_TOLERANCE = .02;
+// Borrowed, read-only contacts. The next query for this state updates them in place.
+export function contacts(s, ground = heightAt) {
+  const sample = sampleGround(s, ground);
+  const pitch = s.pitch ?? 0, roll = s.roll ?? 0;
+  if (sample.y === s.y && sample.pitch === pitch && sample.roll === roll) return sample.wheels;
+  sample.y = s.y; sample.pitch = pitch; sample.roll = roll;
+  const cp = Math.cos(pitch), sp = Math.sin(pitch), cr = Math.cos(roll), sr = Math.sin(roll);
+  for (let i = 0; i < WHEELS.length; i++) {
+    const wheel = sample.wheels[i], p = WHEELS[i];
+    // Inverse YXZ chassis transform of the desired world-space wheel centre.
+    const localY = cr * ((wheel.y + WHEEL_RADIUS - s.y) * cp + p.z * sp) - p.x * sr;
+    wheel.suspensionY = Math.max(-MAX_DROP, Math.min(-MIN_DROP, localY));
+    wheel.grounded = localY >= -MAX_DROP - CONTACT_TOLERANCE;
+  }
+  return sample.wheels;
 }
 export function createState() {
-  return { ...START, y: heightAt(START.x, START.z) + 1.06, vy: 0, speed: 0,
+  return { ...START, y: heightAt(START.x, START.z) + RIDE_HEIGHT, vy: 0, speed: 0,
     pitch: 0, roll: 0, steer: 0, wheelAngle: 0, distance: 0, collision: false, boundary: false };
 }
-export function stepDrive(s, input, dt, obstacles = OBSTACLES, rockField = null) {
-  const before = { x: s.x, z: s.z };
+export function stepDrive(s, input, dt, obstacles = LANDMARKS, contactResolver = null) {
+  const beforeX = s.x, beforeZ = s.z;
   const throttle = Number(!!input.forward) - Number(!!input.reverse);
   const turn = Number(!!input.left) - Number(!!input.right);
   s.steer += (turn * .44 - s.steer) * (1 - Math.exp(-7 * dt));
@@ -85,29 +140,34 @@ export function stepDrive(s, input, dt, obstacles = OBSTACLES, rockField = null)
   s.collision = false;
   if (!s.boundary) {
     s.x = nx; s.z = nz;
-    for (const rock of obstacles) {
-      if (rockField?.resolveContact(s, rock, dt)) continue;
-      if (rock.r < .42) continue;
-      const dx = s.x - rock.x, dz = s.z - rock.z, d = Math.hypot(dx, dz), min = rock.r + 1.25;
+    for (const object of obstacles) {
+      // Use current positions, including corrections from earlier contacts this step.
+      const min = object.r + ROVER_RADIUS;
+      const dx = s.x - object.x, dz = s.z - object.z;
+      if (Math.abs(dx) >= min || Math.abs(dz) >= min) continue;
+      if (contactResolver?.resolveContact(s, object, dt)) continue;
+      const d = Math.hypot(dx, dz);
       if (d < min) {
-        s.x = rock.x + (d > .001 ? dx / d : 1) * min;
-        s.z = rock.z + (d > .001 ? dz / d : 0) * min;
+        s.x = object.x + (d > .001 ? dx / d : 1) * min;
+        s.z = object.z + (d > .001 ? dz / d : 0) * min;
         s.speed *= .2; s.collision = true;
       }
     }
   } else s.speed = 0;
-  const hs = contacts(s), front = (hs[0] + hs[3]) / 2, back = (hs[2] + hs[5]) / 2;
-  const pitch = Math.atan2(front - back, 2.4);
-  const roll = Math.atan2((hs[3] + hs[4] + hs[5] - hs[0] - hs[1] - hs[2]) / 3, 2.06);
+  const hs = sampleGround(s, heightAt).wheels;
+  const front = (hs[FRONT[0]].y + hs[FRONT[1]].y) / 2, back = (hs[REAR[0]].y + hs[REAR[1]].y) / 2;
+  const left = hs[0].y + hs[1].y + hs[2].y, right = hs[3].y + hs[4].y + hs[5].y;
+  const pitch = Math.atan2(front - back, WHEELBASE);
+  const roll = Math.atan2((right - left) / 3, TRACK_WIDTH);
   s.pitch += (pitch - s.pitch) * (1 - Math.exp(-8 * dt));
   s.roll += (roll - s.roll) * (1 - Math.exp(-8 * dt));
-  const support = hs.reduce((a, b) => a + b, 0) / 6 + 1.06;
-  if (s.y > support + .14) s.vy -= 1.62 * dt;
+  const support = (left + right) / WHEELS.length + RIDE_HEIGHT;
+  if (s.y > support + .14) s.vy -= GRAVITY * dt;
   else s.vy += ((support - s.y) * 65 - s.vy * 12) * dt;
   s.y += s.vy * dt;
   if (s.y < support - .18) { s.y = support - .18; s.vy = Math.max(0, s.vy); }
-  const traveled = Math.hypot(s.x - before.x, s.z - before.z);
+  const traveled = Math.hypot(s.x - beforeX, s.z - beforeZ);
   s.distance += traveled;
-  s.wheelAngle += Math.sign(s.speed) * traveled / .44;
+  s.wheelAngle += Math.sign(s.speed) * traveled / WHEEL_RADIUS;
   return s;
 }

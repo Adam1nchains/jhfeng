@@ -1,3 +1,7 @@
+import { GRAVITY, ROVER_RADIUS } from './lunar-constants.js';
+
+const MAX_MOVING = 20;
+
 // Animate the original obstacle instances, keeping their initial placement and shape.
 export function rockKind(radius) { return radius <= .65 ? 'small' : radius <= 1.10 ? 'medium' : 'large'; }
 
@@ -18,9 +22,16 @@ function rotateRock(r, dt) {
   r.qx = qx / length; r.qy = qy / length; r.qz = qz / length; r.qw = qw / length;
 }
 
+function advanceRock(r, dt) {
+  r.age += dt; r.vy -= GRAVITY * dt;
+  r.x += r.vx * dt; r.y += r.vy * dt; r.z += r.vz * dt;
+  rotateRock(r, dt);
+}
+
 export class RockField {
   constructor(rocks, heightAt) {
     this.heightAt = heightAt; this.active = new Set(); this.dirty = new Set(); this.limit = 12;
+    this.landing = new Set(); this.roverX = 0; this.roverZ = 0;
     this.time = 0; this.hits = 0; this.peak = 0;
     this.rocks = rocks.map((r, id) => ({ ...r, ...initialOrientation(r.rotation || 0), id, kind: rockKind(r.r),
       y: heightAt(r.x, r.z) + r.r * .24, rx: .15, ry: r.rotation || 0, rz: .12,
@@ -30,24 +41,55 @@ export class RockField {
     r.y = this.heightAt(r.x, r.z) + r.r * .24;
     r.vx = r.vy = r.vz = r.sx = r.sy = r.sz = 0;
     if (r.kind === 'large') { r.rx = .15; r.rz = .12; }
-    r.active = false; this.active.delete(r.id); this.dirty.add(r.id);
+    r.active = false; this.active.delete(r.id); this.landing.delete(r.id); this.dirty.add(r.id);
+  }
+  get movingCount() { return this.active.size + this.landing.size; }
+  someMoving(test) {
+    for (const id of this.active) if (test(this.rocks[id])) return true;
+    for (const id of this.landing) if (test(this.rocks[id])) return true;
+    return false;
+  }
+  releaseSlot(allowLanding) {
+    // Preserve nearby movement. A launch still at ground height counts as flight.
+    let chosen, grounded = false, best = -1;
+    for (const id of this.active) {
+      const r = this.rocks[id];
+      const onGround = r.vy <= 0 && r.y <= this.heightAt(r.x, r.z) + r.r * .24;
+      if (!onGround && (grounded || !allowLanding)) continue;
+      const distance = Math.hypot(r.x - this.roverX, r.z - this.roverZ);
+      const score = (1 + distance) / (1 + Math.hypot(r.vx, r.vy, r.vz));
+      if (onGround === grounded && score <= best) continue;
+      chosen = r; grounded = onGround; best = score;
+    }
+    if (!chosen) return false;
+    if (grounded) this.sleep(chosen);
+    else {
+      this.active.delete(chosen.id);
+      this.landing.add(chosen.id);
+    }
+    return true;
   }
   setBudget(limit) {
-    this.limit = Math.max(1, Math.min(20, Math.floor(limit)));
-    while (this.active.size > this.limit) this.sleep(this.rocks[this.active.values().next().value]);
+    this.limit = Math.max(1, Math.min(MAX_MOVING, Math.floor(limit)));
+    while (this.active.size > this.limit) this.releaseSlot(true);
   }
   activate(r) {
-    if (r.active) return;
-    // A full pool must never turn a small rock back into an immovable wall.
-    if (this.active.size >= this.limit) this.sleep(this.rocks[this.active.values().next().value]);
-    r.active = true; r.age = 0; this.active.add(r.id); this.peak = Math.max(this.peak, this.active.size);
+    if (this.active.has(r.id)) return true;
+    this.landing.delete(r.id);
+    if (this.active.size >= this.limit || this.movingCount >= MAX_MOVING) {
+      if (!this.releaseSlot(this.movingCount < MAX_MOVING)) return false;
+    }
+    r.active = true; r.age = r.restTime = 0; this.active.add(r.id);
+    this.peak = Math.max(this.peak, this.active.size);
+    return true;
   }
   resolveContact(rover, rock, dt) {
     // Fixed landmarks remain immovable; every original rock has a size response.
     if (!rock.kind) return false;
     if (rock.active && rock.y - this.heightAt(rock.x, rock.z) > 1.6) return true;
-    const dx = rock.x - rover.x, dz = rock.z - rover.z, d = Math.hypot(dx, dz), reach = rock.r + 1.25;
+    const dx = rock.x - rover.x, dz = rock.z - rover.z, d = Math.hypot(dx, dz), reach = rock.r + ROVER_RADIUS;
     if (d >= reach) return true;
+    this.roverX = rover.x; this.roverZ = rover.z;
     const ground = this.heightAt(rock.x, rock.z);
     if (rover.y - ground > 2.5 + rock.r) return true;
     const sign = Math.sign(rover.speed) || 1, fx = -Math.sin(rover.yaw) * sign, fz = -Math.cos(rover.yaw) * sign;
@@ -60,15 +102,17 @@ export class RockField {
       // Sustained throttle at rest cannot repeatedly pump a boulder down the road.
       rover.x -= nx * (reach - d); rover.z -= nz * (reach - d);
       if (drivingInto <= .02) return true;
+      if (drivingInto > speed * .5) rover.collision = true;
       rover.speed *= Math.max(.08, 1 - .92 * drivingInto / speed);
       if (approach < .35 || this.time - rock.lastHit < .65) return true;
+      if (!this.activate(rock)) return true;
       const mobility = Math.min(1, (1.1 / rock.r) ** 3);
       const kick = Math.min(1.2, approach * .35) * mobility;
       rock.vx = nx * kick; rock.vz = nz * kick;
       const tilt = Math.min(.7, approach * .22) * mobility;
       rock.sx = -nz * tilt; rock.sz = nx * tilt;
       rock.lastHit = this.time; rock.age = 0; this.hits++;
-      this.activate(rock); this.dirty.add(rock.id);
+      this.dirty.add(rock.id);
       return true;
     }
     // Allow backing away without repeatedly re-launching the same object.
@@ -80,8 +124,14 @@ export class RockField {
       rover.x -= nx * overlap * (1 - mobility); rover.z -= nz * overlap * (1 - mobility);
       rover.speed *= Math.exp(-2.4 * dt);
     }
-    this.activate(rock); this.dirty.add(rock.id);
-    if (this.time - rock.lastHit < .32) return true;
+    this.dirty.add(rock.id);
+    const cooling = this.time - rock.lastHit < .32;
+    if (cooling && rock.active) return true;
+    // Even if all 20 slots are airborne the wheel still shoves the next stone.
+    if (cooling || !this.activate(rock)) {
+      rock.y = this.heightAt(rock.x, rock.z) + rock.r * .24;
+      return true;
+    }
     rock.lastHit = this.time; rock.age = 0; this.hits++;
     const massFactor = small ? 1 - (rock.r - .25) * .75 : .22;
     // Apply only the closing velocity, never reset a moving rock to a canned kick.
@@ -101,7 +151,14 @@ export class RockField {
     return true;
   }
   step(dt, rover) {
-    this.time += dt;
+    this.time += dt; this.roverX = rover.x; this.roverZ = rover.z;
+    // Overflow flights retain momentum to first contact, without bounce or rolling.
+    for (const id of this.landing) {
+      const r = this.rocks[id];
+      advanceRock(r, dt);
+      if (r.y <= this.heightAt(r.x, r.z) + r.r * .24) this.sleep(r);
+      else this.dirty.add(id);
+    }
     for (const id of this.active) {
       const heavy = this.rocks[id];
       if (heavy.kind === 'large') {
@@ -118,9 +175,8 @@ export class RockField {
         else this.dirty.add(id);
         continue;
       }
-      const r = this.rocks[id]; r.age += dt; r.vy -= 1.62 * dt;
-      r.x += r.vx * dt; r.y += r.vy * dt; r.z += r.vz * dt;
-      rotateRock(r, dt);
+      const r = this.rocks[id];
+      advanceRock(r, dt);
       const floor = this.heightAt(r.x, r.z) + r.r * .24;
       if (r.y <= floor) {
         const impact = Math.max(0, -r.vy), bounce = impact > .55 && r.kind === 'small' ? .16 : 0;
@@ -140,12 +196,12 @@ export class RockField {
           const gx = (this.heightAt(r.x + .1, r.z) - this.heightAt(r.x - .1, r.z)) / .2;
           const gz = (this.heightAt(r.x, r.z + .1) - this.heightAt(r.x, r.z - .1)) / .2;
           if (Math.hypot(r.vx, r.vz) > .06 || Math.hypot(gx, gz) > .65) {
-            const gravity = 1.62 * dt / (1 + gx * gx + gz * gz);
+            const gravity = GRAVITY * dt / (1 + gx * gx + gz * gz);
             r.vx -= gx * gravity; r.vz -= gz * gravity;
           }
           // Time-based rolling resistance, only while in contact with the ground.
           const speed = Math.hypot(r.vx, r.vz);
-          const rolling = speed > 1e-8 ? Math.max(0, 1 - .18 * 1.62 * dt / speed) : 0;
+          const rolling = speed > 1e-8 ? Math.max(0, 1 - .18 * GRAVITY * dt / speed) : 0;
           const resistance = rolling * Math.exp(-(r.kind === 'small' ? 1.8 : 2.8) * dt);
           r.vx *= resistance; r.vz *= resistance; r.sx *= resistance; r.sz *= resistance;
           r.sy *= Math.exp(-5 * dt);

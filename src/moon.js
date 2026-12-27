@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import { START, BASE, TARGET, ROCKS, WHEELS, heightAt, seededRandom, createState, contacts, stepDrive } from './lunar-physics.js';
-import { outdoorReflections, createRockGeometry } from './lunar-visuals.js';
+import { START, BASE, TARGET, ROCKS, WHEELS, heightAt, seededRandom, createState, createCollisionWorld, stepDrive } from './lunar-physics.js';
+import { outdoorReflections, createRockGeometry, finishModel } from './lunar-visuals.js';
 import { createEquipment } from './lunar-equipment.js';
 import { createLandscape, styleRocks } from './lunar-landscape.js';
 import { createTracks } from './lunar-tracks.js';
@@ -8,8 +8,9 @@ import { sites, siteRing, clearTerrain, createMap } from './lunar-navigation.js'
 import { PROFILES, QualityBudget, pixelRatioFor } from './lunar-quality.js';
 import { RockField } from './lunar-rocks.js';
 import { DustField } from './lunar-dust.js';
-import { createHiddenSuit, SUIT_ROCK_INDEX } from './lunar-suit.js';
-import { createBouquet } from './lunar-bouquet.js';
+import { buildHiddenSuit, SUIT_ROCK_INDEX } from './lunar-suit.js';
+import { RoverView, rockShadowBatch } from './lunar-render.js';
+import { buildBouquet } from './lunar-bouquet.js';
 
 const $ = s => document.querySelector(s), canvas = $('#moon');
 const desktop = matchMedia('(min-width: 820px) and (pointer: fine)');
@@ -47,8 +48,29 @@ async function init() {
   Object.assign(sun.shadow.camera, { left: -28, right: 28, top: 28, bottom: -28, near: 1, far: 180 });
   sun.shadow.bias = -.00025; sun.shadow.normalBias = .065;
 
+  // Three normally resets these counters between shadows and the main pass.
+  // Reset once per frame so totals include both passes.
+  sun.shadow.autoUpdate = false;
+  renderer.info.autoReset = false;
+  let shadowFrames = 0, shadowCalls = 0, shadowTriangles = 0;
+  function renderFrame() {
+    if (renderer.shadowMap.enabled && sun.shadow.needsUpdate) {
+      shadowBatch.refresh();
+      shadowFrames++;
+    }
+    shadowCalls = shadowTriangles = 0;
+    renderer.info.reset();
+    renderer.render(scene, camera);
+  }
+
   const rng = seededRandom(54321);
   const { surface, terrain, textures } = createLandscape(scene, renderer, rng);
+  // The terrain is the first opaque draw of the main pass and casts no shadow.
+  terrain.renderOrder = -1;
+  terrain.onBeforeRender = () => {
+    shadowCalls = renderer.info.render.calls;
+    shadowTriangles = renderer.info.render.triangles;
+  };
   await paintLoading();
 
   const rockGeo = createRockGeometry();
@@ -56,28 +78,60 @@ async function init() {
   const rockMesh = new THREE.InstancedMesh(rockGeo, rockMaterial, ROCKS.length); rockMesh.castShadow = rockMesh.receiveShadow = true;
   const dummy = new THREE.Object3D();
   const rockField = new RockField(ROCKS, heightAt);
-  const collisionObjects = [...rockField.rocks, { ...BASE, r: 3.6 }, { ...TARGET, r: 1.3 }];
+  let world = createCollisionWorld(rockField);
   rockMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   rockMesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 270);
-  function writeRock(id) {
+  function writeRock(id, slot = id) {
     const r = rockField.rocks[id]; dummy.position.set(r.x, r.y, r.z);
     dummy.scale.set(r.r, r.r * r.stretch * .7, r.r * .85); if (r.kind === 'large') dummy.rotation.set(r.rx, r.ry, r.rz);
     else dummy.quaternion.set(r.qx, r.qy, r.qz, r.qw);
-    dummy.updateMatrix(); rockMesh.setMatrixAt(id, dummy.matrix);
+    dummy.updateMatrix(); rockMesh.setMatrixAt(slot, dummy.matrix);
   }
   rockField.rocks.forEach(r => writeRock(r.id)); scene.add(rockMesh);
   const syncGround = styleRocks(rockMesh, rockField, terrain);
-  const hiddenSuit = createHiddenSuit(rockField.rocks[SUIT_ROCK_INDEX], rockGeo, heightAt, START);
-  hiddenSuit.group.visible = false; scene.add(hiddenSuit.group); collisionObjects.push(...hiddenSuit.colliders);
-  const bouquet = createBouquet(hiddenSuit, heightAt);
-  bouquet.group.visible = false; scene.add(bouquet.group); collisionObjects.push(bouquet.body.collider);
-  const contactResolver = { resolveContact: (rover, object, dt) => bouquet.body.resolveContact(rover, object) || rockField.resolveContact(rover, object, dt) };
+  const shadowBatch = rockShadowBatch(rockMesh, rockField.rocks, sun);
+  const host = rockField.rocks[SUIT_ROCK_INDEX];
+  let hiddenSuit, bouquet;
+  // These models start over 130 m away. Build them incrementally after the
+  // first paint, keeping incomplete meshes out of the scene and collision list.
+  function* prepareModels() {
+    const suit = yield* buildHiddenSuit(host, rockGeo, heightAt, START);
+    const roses = yield* buildBouquet(suit, heightAt);
+    const ready = createCollisionWorld(rockField, suit.colliders, roses.body);
+    // Settle the distant bouquet once, without keeping the scene awake to
+    // animate a sub-centimetre adjustment that cannot yet be seen.
+    for (let i = 0; i < 270 && roses.body.active; i++) {
+      if (i % 15 === 0) yield;
+      roses.body.step(fixed, ready.collisionObjects, rockField);
+    }
+    roses.sync();
+    suit.setDetail(budget.tier !== 0);
+    suit.group.visible = roses.group.visible = false;
+    scene.add(suit.group, roses.group);
+    hiddenSuit = suit; bouquet = roses;
+    world = ready;
+  }
+  const models = prepareModels();
+  function buildNextStage() {
+    if (bouquet) return;
+    try {
+      if (models.next().done) { if (bouquet.body.active) wake(); return; }
+      if (window.requestIdleCallback) window.requestIdleCallback(buildNextStage, { timeout: 150 });
+      else setTimeout(buildNextStage, 32);
+    } catch (error) { fail(error); }
+  }
+
   function syncRocks() {
     const dirty = rockField.takeDirty(); if (!dirty.length) return;
     syncGround(dirty);
-    if (dirty.includes(SUIT_ROCK_INDEX)) hiddenSuit.sync();
-    for (const id of dirty) { writeRock(id); rockMesh.instanceMatrix.addUpdateRange(id * 16, 16); }
+    if (dirty.includes(SUIT_ROCK_INDEX)) hiddenSuit?.sync();
+    for (const id of dirty) {
+      const slot = shadowBatch.slots[id];
+      writeRock(id, slot); rockMesh.instanceMatrix.addUpdateRange(slot * 16, 16);
+    }
     rockMesh.instanceMatrix.needsUpdate = true;
+    shadowBatch.invalidate();
+    sun.shadow.needsUpdate = true;
   }
   const pebbleMaterial = new THREE.MeshStandardMaterial({ color: 0x777d80, roughness: 1, flatShading: true });
   const pebbles = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), pebbleMaterial, 950);
@@ -144,16 +198,17 @@ async function init() {
     dustMaterial.uniforms.maxPointSize.value = 18 * ratio;
     rockField.setBudget(budget.scale < .7 ? 2 : profile.activeRocks); syncRocks();
     if (currentTier !== budget.tier) {
-      hiddenSuit.setDetail(!low);
+      hiddenSuit?.setDetail(!low);
       const changedShadows = renderer.shadowMap.enabled !== profile.shadows;
       renderer.shadowMap.enabled = profile.shadows;
       if (sun.shadow.mapSize.x !== profile.shadowSize) {
         sun.shadow.map?.dispose(); sun.shadow.map = null; sun.shadow.mapSize.set(profile.shadowSize, profile.shadowSize);
       }
-      sun.shadow.needsUpdate = true;
       pebbles.count = profile.pebbles; rockMesh.geometry = low ? coarseRocks : rockGeo;
       dustField.setBudget(profile.dust); syncDust();
       contact.visible = low;
+      // A tier change can happen with a parked rover, even without a new pose.
+      updateRover();
       for (const material of [surface, rockMaterial]) material.normalMap = low ? null : textures.normalMap;
       if (changedShadows) scene.traverse(obj => { if (obj.material) obj.material.needsUpdate = true; });
       currentTier = budget.tier;
@@ -162,6 +217,7 @@ async function init() {
   }
 
   let state = createState(), paused = false, mission = 0, dockTime = 0, completionTime = 0;
+  const motion = new RoverView(state), display = motion.display;
   const defaultView = { yaw: .30, pitch: .245, distance: 9.25 };
   let { yaw: cameraYaw, pitch: cameraPitch, distance: cameraDistance } = defaultView;
   let dragging = false, pointerX = 0, pointerY = 0, lastDrag = -Infinity;
@@ -205,6 +261,7 @@ async function init() {
   function reset() {
     const distance = state.distance;
     state = createState(); state.distance = distance;
+    motion.reset(state); accumulator = 0;
     tracks.reset(); dustField.clear(); syncDust(); clearKeys();
     ({ yaw: cameraYaw, pitch: cameraPitch, distance: cameraDistance } = defaultView);
     dockTime = 0; lastDrag = -Infinity;
@@ -231,7 +288,7 @@ async function init() {
   }
   function savePhoto() {
     // Read the current frame immediately. No persistent back buffer while driving.
-    renderer.render(scene, camera);
+    renderFrame();
     canvas.toBlob(blob => {
       if (!blob) { if (photoMode) togglePhoto(); notice('Could not save the photo.'); return; }
       const link = document.createElement('a');
@@ -243,7 +300,7 @@ async function init() {
   }
   $('#quality').addEventListener('change', e => {
     qualityMode = e.target.value; budget.setMode(qualityMode); applyQuality();
-    updateRover(); renderer.render(scene, camera); wake();
+    renderFrame(); wake();
   });
   $('#pause').onclick = () => setPause(!paused); $('#resume').onclick = () => setPause(false); $('#reset').onclick = reset;
   let helpWasPaused = false;
@@ -311,9 +368,9 @@ async function init() {
   function updateCamera(dt, snap = false) {
     oldEye.copy(camera.position); oldLook.copy(look);
     if (!photoMode && !dragging && performance.now() - lastDrag > 2000 && Math.abs(state.speed) > .3) cameraYaw *= Math.exp(-dt * 1.5);
-    camTarget.set(state.x, state.y + .65, state.z);
-    const angle = state.yaw + cameraYaw;
-    desiredCamera.set(state.x + Math.sin(angle) * cameraDistance * Math.cos(cameraPitch), state.y + .7 + Math.sin(cameraPitch) * cameraDistance, state.z + Math.cos(angle) * cameraDistance * Math.cos(cameraPitch));
+    camTarget.set(display.x, display.y + .65, display.z);
+    const angle = display.yaw + cameraYaw;
+    desiredCamera.set(display.x + Math.sin(angle) * cameraDistance * Math.cos(cameraPitch), display.y + .7 + Math.sin(cameraPitch) * cameraDistance, display.z + Math.cos(angle) * cameraDistance * Math.cos(cameraPitch));
     camera.position.lerp(desiredCamera, snap ? 1 : 1 - Math.exp(-dt * (photoMode ? 12 : 5)));
     look.lerp(camTarget, snap ? 1 : 1 - Math.exp(-dt * 8));
     clearTerrain(look, camera.position);
@@ -321,28 +378,25 @@ async function init() {
     return camera.position.distanceToSquared(oldEye) + look.distanceToSquared(oldLook) > 1e-9;
   }
   function updateRover() {
-    rover.position.set(state.x, state.y, state.z); rover.rotation.set(state.pitch, state.yaw, state.roll, 'YXZ'); rover.updateMatrixWorld(true);
+    rover.position.set(display.x, display.y, display.z); rover.rotation.set(display.pitch, display.yaw, display.roll, 'YXZ');
     if (contact.visible) {
-      contact.position.set(state.x, heightAt(state.x, state.z) + .04, state.z);
-      local.set(heightAt(state.x - .1, state.z) - heightAt(state.x + .1, state.z), .2,
-        heightAt(state.x, state.z - .1) - heightAt(state.x, state.z + .1)).normalize();
-      contact.quaternion.setFromUnitVectors(planeNormal, local); contact.rotateZ(state.yaw);
+      contact.position.set(display.x, heightAt(display.x, display.z) + .04, display.z);
+      local.set(heightAt(display.x - .1, display.z) - heightAt(display.x + .1, display.z), .2,
+        heightAt(display.x, display.z - .1) - heightAt(display.x, display.z + .1)).normalize();
+      contact.quaternion.setFromUnitVectors(planeNormal, local); contact.rotateZ(display.yaw);
     }
-    const cos = Math.cos(state.yaw), sin = Math.sin(state.yaw);
-    const hs = contacts(state);
     wheels.forEach((w, i) => {
-      local.set(state.x + cos * w.p.x + sin * w.p.z, hs[i] + .44, state.z - sin * w.p.x + cos * w.p.z);
-      rover.worldToLocal(local);
-      w.assembly.position.y = THREE.MathUtils.clamp(local.y, -1, -.32);
-      w.assembly.rotation.y = w.p.z < -.5 ? state.steer : w.p.z > .5 ? -state.steer * .45 : 0;
-      w.wheel.rotation.x = -state.wheelAngle;
+      w.assembly.position.y = display.suspension[i];
+      w.assembly.rotation.y = w.p.z < -.5 ? display.steer : w.p.z > .5 ? -display.steer * .45 : 0;
+      w.wheel.rotation.x = -display.wheelAngle;
       pivot.set(Math.sign(w.p.x) * .62, -.13, w.p.z - .22);
       link.subVectors(w.assembly.position, pivot);
       w.arm.position.copy(pivot).lerp(w.assembly.position, .5);
       w.arm.scale.y = link.length() / Math.hypot(w.p.x - pivot.x, -.47, .22);
       w.arm.quaternion.setFromUnitVectors(up, link.normalize());
     });
-    sun.target.position.set(state.x, 0, state.z); sun.position.copy(sun.target.position).add(sunOffset);
+    sun.shadow.needsUpdate = true;
+    sun.target.position.set(display.x, 0, display.z); sun.position.copy(sun.target.position).add(sunOffset);
   }
 
   function missionTick(dt) {
@@ -386,9 +440,14 @@ async function init() {
     camera.aspect = innerWidth / innerHeight;
     if (photoMode) compose(); else camera.updateProjectionMatrix();
     applyQuality();
-    if (paused) renderer.render(scene, camera); else wake();
+    if (paused) renderFrame(); else wake();
   }
   function simulate(dt) {
+    if (!bouquet && Math.hypot(state.x - host.x, state.z - host.z) < 85) {
+      // Works even when idle callbacks have been starved. Finish well before
+      // the visibility or contact boundaries, also after a restored position.
+      finishModel(models);
+    }
     accumulator += dt;
     const input = {
       forward: keys.has('KeyW') || keys.has('ArrowUp'), reverse: keys.has('KeyS') || keys.has('ArrowDown'),
@@ -396,20 +455,29 @@ async function init() {
     };
     let bouquetMoved = false;
     while (accumulator >= fixed) {
-      stepDrive(state, input, fixed, collisionObjects, contactResolver);
+      stepDrive(state, input, fixed, world.collisionObjects, world.contactResolver);
+      motion.capture(state);
       rockField.step(fixed, state);
-      if (bouquet.body.active || rockField.active.size) {
-        bouquet.body.step(fixed, collisionObjects); bouquetMoved = true;
+      if (bouquet && (bouquet.body.active || rockField.movingCount)) {
+        const wasMoving = bouquet.body.active;
+        bouquet.body.step(fixed, world.collisionObjects, rockField);
+        bouquetMoved ||= wasMoving || bouquet.body.active;
       }
       dustField.step(fixed, state);
       tracks.markTracks(state);
       accumulator -= fixed;
     }
     syncDust(); syncRocks();
-    hiddenSuit.group.visible = Math.hypot(state.x - hiddenSuit.group.position.x, state.z - hiddenSuit.group.position.z) < 70;
-    if (bouquetMoved) bouquet.sync();
-    bouquet.group.visible = Math.hypot(state.x - bouquet.body.position.x, state.z - bouquet.body.position.z) < 55;
-    updateRover();
+    if (bouquet) {
+      const suitVisible = Math.hypot(state.x - hiddenSuit.group.position.x, state.z - hiddenSuit.group.position.z) < 70;
+      const rosesVisible = Math.hypot(state.x - bouquet.body.position.x, state.z - bouquet.body.position.z) < 55;
+      if (suitVisible !== hiddenSuit.group.visible || rosesVisible !== bouquet.group.visible ||
+          (rosesVisible && bouquetMoved)) sun.shadow.needsUpdate = true;
+      hiddenSuit.group.visible = suitVisible;
+      if (rosesVisible && (bouquetMoved || !bouquet.group.visible)) bouquet.sync();
+      bouquet.group.visible = rosesVisible;
+    }
+    if (motion.sample(accumulator / fixed)) updateRover();
   }
   function measure(rawDt) {
     if (rawDt <= 0) return;
@@ -436,9 +504,10 @@ async function init() {
       roll: +state.roll.toFixed(3), cameraYaw: +cameraYaw.toFixed(3), cameraDistance, trackCount: tracks.mesh.count,
       fps: frames.length ? Math.round(1000 * frames.length / frames.reduce((a, b) => a + b, 0)) : 0,
       p95Ms: +(sorted[Math.floor(sorted.length * .95)] || 0).toFixed(1), samples: frames.length,
+      shadowFrames, shadowCalls, shadowTriangles, shadowRocks: renderer.shadowMap.enabled ? shadowBatch.count : 0,
       drawCalls: renderer.info.render.calls, triangles: renderer.info.render.triangles, frame: renderer.info.render.frame,
       completionTime, qualityMode, quality: PROFILES[budget.tier].name, pixelRatio: +renderer.getPixelRatio().toFixed(2),
-      shadows: renderer.shadowMap.enabled, qualityChanges, activeRocks: rockField.active.size, rockLimit: rockField.limit,
+      shadows: renderer.shadowMap.enabled, qualityChanges, activeRocks: rockField.active.size, landingRocks: rockField.landing.size, rockLimit: rockField.limit,
       rockHits: rockField.hits, peakRocks: rockField.peak, dustParticles: dustCount, dustLimit: dustField.limit
     });
   }
@@ -454,11 +523,11 @@ async function init() {
     }
     const movingCamera = updateCamera(dt);
     if (!photoMode) missionTick(dt);
-    renderer.render(scene, camera);
+    renderFrame();
 
     // Give suspension, landing detection, dust and collisions time to finish.
     const moving = !photoMode && (keys.size || state.speed || Math.abs(state.vy) > .001 ||
-      dustCount || rockField.active.size || bouquet.body.active || dockTime);
+      dustCount || rockField.movingCount || bouquet?.body.active || dockTime);
     quiet = movingCamera || moving ? 0 : quiet + dt;
     const idle = quiet > (photoMode ? .12 : .85);
     uiTimer += dt;
@@ -466,8 +535,9 @@ async function init() {
     if (!idle) pending = requestAnimationFrame(animate);
   }
   await paintLoading();
-  updateCamera(1, true); updateRover();
+  updateCamera(1, true);
   addEventListener('resize', resize); resize();
   $('#loading').hidden = true; canvas.focus({ preventScroll: true });
+  requestAnimationFrame(() => setTimeout(buildNextStage, 0));
   setTimeout(() => $('#first-hint').classList.add('dismissed'), 8000);
 }

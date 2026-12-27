@@ -41,7 +41,7 @@ test('medium rocks move with resistance and stay near the surface', () => {
 test('large rocks shift slightly, resist sustained pushing and cannot be launched', () => {
   const { s, f, r } = setup(1.7); run(s, f, 6);
   assert.equal(r.x, 0); assert.ok(43 - r.z > .01 && 43 - r.z < .25); assert.ok(f.hits > 0);
-  assert.ok(s.z >= r.z + r.r + 1.249); assert.ok(s.speed < .1);
+  assert.ok(s.z >= r.z + r.r + 1.249); assert.ok(s.speed < .1); assert.equal(s.collision, true);
   assert.equal(r.y, heightAt(r.x, r.z) + r.r * .24);
   const settledZ = r.z, hits = f.hits; run(s, f, 12);
   assert.equal(r.z, settledZ); assert.equal(f.hits, hits); assert.equal(f.active.size, 0);
@@ -79,6 +79,47 @@ test('low-budget pool never makes a small obstacle immovable', () => {
     assert.ok(r.active); assert.ok(r.vy > 0); assert.ok(s.speed > 2);
   }
   assert.equal(f.hits, 8); f.setBudget(1); assert.equal(f.active.size, 1);
+});
+test('a budget drop retires distant, slow grounded rocks before nearby movement or flight', () => {
+  const f = new RockField([0, 1, 2, 3].map(x => ({ x, z: 0, r: .4 })), () => 0);
+  const [air, near, fast, slow] = f.rocks;
+  air.y = 1; fast.vx = 2;
+  for (const r of f.rocks) f.activate(r);
+  f.setBudget(3);
+  assert.equal(slow.active, false); assert.equal(f.landing.size, 0);
+  assert.ok(fast.active && near.active && air.active);
+  f.setBudget(1);
+  assert.deepEqual([...f.active], [air.id]); assert.equal(air.y, 1);
+});
+test('replaced flights coast to first contact, keep rendering and can rejoin the main pool', () => {
+  const f = new RockField([{ x: 0, z: 0, r: .5 }, { x: 5, z: 0, r: .5 }], () => 0);
+  const s = { x: 0, z: 0 }, [a, b] = f.rocks;
+  a.y = 1; a.vx = 2; a.sy = .4; b.y = 1.5;
+  f.activate(a); f.activate(b); f.setBudget(1);
+  assert.equal(f.landing.has(b.id), true); assert.equal(b.y, 1.5);
+  f.activate(b);
+  assert.equal(f.active.has(b.id), true); assert.deepEqual([...f.landing], [a.id]);
+  assert.equal(f.movingCount, 2); assert.equal(a.y, 1);
+  const yaw = a.qy;
+  f.step(dt, s);
+  assert.equal(a.x, 2 * dt); assert.ok(a.y > .99 && a.y < 1); assert.notEqual(a.qy, yaw);
+  assert.ok(f.takeDirty().includes(a.id));
+  for (let i = 0; i < 450; i++) f.step(dt, s);
+  assert.equal(f.movingCount, 0); assert.equal(a.y, a.r * .24); assert.ok(a.x > 2);
+  f.takeDirty(); f.step(dt, s); assert.deepEqual(f.takeDirty(), []);
+});
+test('even a full airborne pool is bounded and does not turn the next pebble into a wall', () => {
+  const f = new RockField(Array.from({ length: 21 }, (_, x) => ({ x, z: 0, r: .3 })), () => 0);
+  f.setBudget(20);
+  for (const r of f.rocks.slice(0, 20)) { r.y = 1; f.activate(r); }
+  f.setBudget(1);
+  const s = { ...createState(), x: 20, y: 1.06, z: 1.5, speed: 3 }, extra = f.rocks[20];
+  assert.equal(f.resolveContact(s, extra, dt), true);
+  assert.ok(extra.z < 0); assert.equal(s.speed, 3);
+  assert.equal(f.active.size, 1); assert.equal(f.movingCount, 20);
+  assert.ok(f.rocks.slice(0, 20).every(r => r.y === 1));
+  for (let i = 0; i < 450; i++) f.step(dt, s);
+  assert.equal(f.movingCount, 0);
 });
 test('a rock settles at its new position and no longer updates while sleeping', () => {
   const { s, f, r } = setup(.5); run(s, f, 2.5);

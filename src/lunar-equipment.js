@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { panelTexture, foilTexture, batchParts } from './lunar-visuals.js';
+import { WHEEL_RADIUS, WHEEL_WIDTH, TREAD_WIDTH, GROUSERS } from './lunar-constants.js';
 
 // Keep the suspension independent, but bake all stationary detailing into the
 // same material batches as the main body. Tint trim and dust at the vertices.
@@ -131,7 +132,7 @@ export function createEquipment({ scene, WHEELS, BASE, TARGET, heightAt }) {
   rod(rover, [-.57, -.18, -1.9], [-.22, -.30, -2.05], .045);
   box(rover, -.19, -.32, -2.04, .25, .14, .18, dark);
 
-  const wheelGeo = new THREE.CylinderGeometry(.44, .44, .32, 24).rotateZ(Math.PI / 2);
+  const wheelGeo = new THREE.CylinderGeometry(WHEEL_RADIUS, WHEEL_RADIUS, WHEEL_WIDTH, 24).rotateZ(Math.PI / 2);
   const wheels = WHEELS.map(p => {
     const assembly = new THREE.Group();
     assembly.position.set(p.x, -.60, p.z);
@@ -146,9 +147,9 @@ export function createEquipment({ scene, WHEELS, BASE, TARGET, heightAt }) {
       const a = i * Math.PI / 3;
       box(wheel, side * .19, Math.sin(a) * .124, Math.cos(a) * .124, .021, .036, .113, ivory, .77).rotation.x = -a;
     }
-    for (let i = 0; i < 16; i++) {
-      const a = i * Math.PI / 8;
-      box(wheel, 0, Math.sin(a) * .435, Math.cos(a) * .435, .36, .033, .055, ivory, .55).rotation.x = -a;
+    for (let i = 0; i < GROUSERS; i++) {
+      const a = i * Math.PI * 2 / GROUSERS, radius = WHEEL_RADIUS - .005;
+      box(wheel, 0, Math.sin(a) * radius, Math.cos(a) * radius, TREAD_WIDTH, .033, .055, ivory, .55).rotation.x = -a;
     }
     batchParts(wheel);
     const arm = rod(rover, [side * .62, -.13, p.z - .22], [p.x, -.60, p.z], .065, dark);

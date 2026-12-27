@@ -2,12 +2,14 @@
 
 A desktop-first lunar rover experience, served directly at https://jhfeng.com/ through GitHub Pages.
 
-- WASD: drive; mouse drag / wheel: camera; Space: brake; R: reset; Esc: pause.
+- Drive with WASD, drag or scroll to move the camera, press Space to brake, R to reset and Esc to pause.
 - Press P to freeze the scene and hide the controls. Drag to orbit, scroll to zoom and Shift-drag to reframe. Press Enter to download a PNG. P or Esc restores the driving camera.
 - Reach the observation point, stop, then return to the lander.
-- Automatic quality starts conservatively and adapts to observed frame times. Resolution recovers in stages before shadows return. Once the scene settles, rendering sleeps until input or a viewport change.
-- Original rocks respond by size: small rocks bounce, medium rocks resist pushing, large rocks remain obstacles.
-- A small loading shell loads the scene only on supported desktop-sized, fine-pointer viewports.
+- Driving physics runs at 90 Hz. The rover, suspension and chase camera interpolate between steps. Wheel tracks and dust use the same ground contacts as the suspension.
+- Automatic quality tests a lower resolution when the frame rate stays steady but low. It restores clarity if the change has no benefit. Sustained stuttering still reduces quality.
+- Only nearby shadow casters enter the local sun map. Camera movement alone reuses the map. Once the scene settles, rendering sleeps until input or a viewport change.
+- Small rocks bounce, medium rocks resist pushing and large rocks shift slightly under a hard impact. Rocks in flight keep falling when quality drops.
+- A small loading shell loads the scene only on supported desktop-sized, fine-pointer viewports. Distant props are built in stages after the first frame.
 
 ## Development
 
