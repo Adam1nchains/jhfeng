@@ -36,6 +36,14 @@ test('manual choices and returning to automatic start with the intended budget',
   q.setMode('low'); assert.equal(q.tier, 0);
   q.setMode('auto'); assert.equal(q.tier, 1); assert.equal(q.slow, 0);
 });
+test('automatic recovery fills the low resolution budget in stages before enabling shadows', () => {
+  const q = new QualityBudget();
+  for (let i = 0; i < 12; i++) q.observe([45]);
+  assert.equal(q.scale, .5);
+  const changes = [];
+  for (let i = 0; i < 54; i++) if (q.observe([16.7])) changes.push([q.tier, q.scale]);
+  assert.deepEqual(changes, [[0, .625], [0, .75], [0, .875], [0, 1], [1, 1]]);
+});
 test('cached terrain matches the actual triangle surface including camera positions beyond the edge', () => {
   const step = SIZE / GRID;
   for (const [x, z] of [[0, 48], [-18.2, -53.7], [-159.9, 30], [163, -168], [30.1, 160]]) {

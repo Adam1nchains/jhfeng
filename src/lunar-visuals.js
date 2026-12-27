@@ -37,7 +37,10 @@ export function regolithTextures(renderer) {
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     return t;
   }
-  const map = texture((x, y, h) => { const value = 163 + h(x, y) * 63; return [value, value, value]; }, true);
+  const map = texture((x, y, h) => {
+    const value = 158 + h(x, y) * 73 + (random() - .5) * 33;
+    return [value, value, value];
+  }, true);
   const normalMap = texture((x, y, h) => {
     const nx = (h(x - 1, y) - h(x + 1, y)) * 3.1, ny = (h(x, y + 1) - h(x, y - 1)) * 3.1;
     const length = Math.hypot(nx, ny, 1); return [(nx / length * .5 + .5) * 255, (ny / length * .5 + .5) * 255, (.5 / length + .5) * 255];
@@ -100,8 +103,8 @@ export function batchParts(group, excluded = new Set()) {
   }
 }
 
-export function createRockGeometry() {
-  const rockGeo = new THREE.IcosahedronGeometry(1, 2), rp = rockGeo.attributes.position;
+export function createRockGeometry(detail = 2) {
+  const rockGeo = new THREE.IcosahedronGeometry(1, detail), rp = rockGeo.attributes.position;
   for (let i = 0; i < rp.count; i++) {
     const x = rp.getX(i), y = rp.getY(i), z = rp.getZ(i), v = 1 + .13 * Math.sin(x * 16 + y * 23 + z * 11);
     rp.setXYZ(i, x * v, y * v, z * v);

@@ -25,7 +25,10 @@ export class QualityBudget {
       if (this.scale > .5) { this.scale = Math.max(.5, this.scale - .15); return true; }
     }
     if (!this.cooldown && this.smooth >= 6 && this.tier < 2) {
-      this.tier++; this.scale = 1; this.smooth = 0; return true;
+      // Restore resolution before re-enabling shadows and finer geometry.
+      if (this.scale < 1) this.scale = Math.min(1, this.scale + .125);
+      else this.tier++;
+      this.smooth = 0; return true;
     }
     return false;
   }

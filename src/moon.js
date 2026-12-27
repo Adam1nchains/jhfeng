@@ -1,6 +1,10 @@
 import * as THREE from 'three';
-import { SIZE, GRID, START, BASE, TARGET, ROCKS, WHEELS, rawHeight, heightAt, seededRandom, createState, contacts, stepDrive } from './lunar-physics.js';
-import { regolithTextures, panelTexture, foilTexture, outdoorReflections, batchParts, createRockGeometry } from './lunar-visuals.js';
+import { START, BASE, TARGET, ROCKS, WHEELS, heightAt, seededRandom, createState, contacts, stepDrive } from './lunar-physics.js';
+import { outdoorReflections, createRockGeometry } from './lunar-visuals.js';
+import { createEquipment } from './lunar-equipment.js';
+import { createLandscape, styleRocks } from './lunar-landscape.js';
+import { createTracks } from './lunar-tracks.js';
+import { sites, siteRing, clearTerrain, createMap } from './lunar-navigation.js';
 import { PROFILES, QualityBudget, pixelRatioFor } from './lunar-quality.js';
 import { RockField } from './lunar-rocks.js';
 import { DustField } from './lunar-dust.js';
@@ -44,30 +48,8 @@ async function init() {
   sun.shadow.bias = -.00025; sun.shadow.normalBias = .065;
 
   const rng = seededRandom(54321);
-  const textures = regolithTextures(renderer);
+  const { surface, terrain, textures } = createLandscape(scene, renderer, rng);
   await paintLoading();
-  const surface = new THREE.MeshStandardMaterial({ color: 0xbfc0c0, roughness: 1, map: textures.map, normalMap: textures.normalMap, normalScale: new THREE.Vector2(.65, .65), vertexColors: true });
-  const terrainGeo = new THREE.PlaneGeometry(SIZE, SIZE, GRID, GRID); terrainGeo.rotateX(-Math.PI / 2);
-  const tp = terrainGeo.attributes.position, colors = new Float32Array(tp.count * 3);
-  for (let i = 0; i < tp.count; i++) {
-    const x = tp.getX(i), z = tp.getZ(i), h = rawHeight(x, z); tp.setY(i, h);
-    const shade = .80 + .09 * Math.sin(x * .075 + z * .04) + .04 * Math.cos(x * .3 - z * .2) + rng() * .015;
-    colors[i * 3] = shade; colors[i * 3 + 1] = shade; colors[i * 3 + 2] = shade * .98;
-  }
-  terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3)); terrainGeo.computeVertexNormals();
-  await paintLoading();
-  const terrain = new THREE.Mesh(terrainGeo, surface); terrain.receiveShadow = true; scene.add(terrain);
-
-  // Low-frequency distant terrain closes the horizon without increasing the driving area.
-  const horizonGeo = new THREE.RingGeometry(154, 1250, 256, 24); horizonGeo.rotateX(-Math.PI / 2);
-  const hp = horizonGeo.attributes.position;
-  for (let i = 0; i < hp.count; i++) {
-    const x = hp.getX(i), z = hp.getZ(i), d = Math.hypot(x, z), a = Math.atan2(z, x);
-    const blend = Math.max(0, Math.min(1, (d - 180) / 160));
-    hp.setY(i, -9 + blend * (19 + 12 * Math.sin(a * 9 + .7) + 9 * Math.cos(a * 17)) + Math.sin(d * .027 + a * 5) * 3 * blend);
-  }
-  horizonGeo.computeVertexNormals();
-  scene.add(new THREE.Mesh(horizonGeo, new THREE.MeshStandardMaterial({ color: 0x64696e, roughness: 1 })));
 
   const rockGeo = createRockGeometry();
   const rockMaterial = new THREE.MeshStandardMaterial({ color: 0x85898d, roughness: 1, flatShading: true, normalMap: textures.normalMap, normalScale: new THREE.Vector2(.22, .22) });
@@ -84,6 +66,7 @@ async function init() {
     dummy.updateMatrix(); rockMesh.setMatrixAt(id, dummy.matrix);
   }
   rockField.rocks.forEach(r => writeRock(r.id)); scene.add(rockMesh);
+  const syncGround = styleRocks(rockMesh, rockField, terrain);
   const hiddenSuit = createHiddenSuit(rockField.rocks[SUIT_ROCK_INDEX], rockGeo, heightAt, START);
   hiddenSuit.group.visible = false; scene.add(hiddenSuit.group); collisionObjects.push(...hiddenSuit.colliders);
   const bouquet = createBouquet(hiddenSuit, heightAt);
@@ -91,8 +74,8 @@ async function init() {
   const contactResolver = { resolveContact: (rover, object, dt) => bouquet.body.resolveContact(rover, object) || rockField.resolveContact(rover, object, dt) };
   function syncRocks() {
     const dirty = rockField.takeDirty(); if (!dirty.length) return;
+    syncGround(dirty);
     if (dirty.includes(SUIT_ROCK_INDEX)) hiddenSuit.sync();
-    rockMesh.instanceMatrix.clearUpdateRanges();
     for (const id of dirty) { writeRock(id); rockMesh.instanceMatrix.addUpdateRange(id * 16, 16); }
     rockMesh.instanceMatrix.needsUpdate = true;
   }
@@ -101,73 +84,14 @@ async function init() {
   // Restore the original sparse decorative grit, without added roadside clusters.
   for (let i = 0; i < 950; i++) { const x = (rng() - .5) * 300, z = (rng() - .5) * 300, r = .04 + rng() * .16; dummy.position.set(x, heightAt(x, z), z); dummy.scale.set(r, r * .55, r * .7); dummy.rotation.set(0, rng() * 6, 0); dummy.updateMatrix(); pebbles.setMatrixAt(i, dummy.matrix); } scene.add(pebbles);
 
-  const mats = {
-    ivory: new THREE.MeshStandardMaterial({ color: 0xcdd0c6, metalness: .45, roughness: .42 }),
-    gold: new THREE.MeshStandardMaterial({ color: 0xb99a58, metalness: .8, roughness: .43, bumpMap: foilTexture(), bumpScale: .055 }),
-    dark: new THREE.MeshStandardMaterial({ color: 0x22292d, metalness: .5, roughness: .52 }),
-    rubber: new THREE.MeshStandardMaterial({ color: 0x444946, metalness: .7, roughness: .67 }),
-    panel: new THREE.MeshStandardMaterial({ color: 0xa4beef, map: panelTexture(), metalness: .3, roughness: .40, envMapIntensity: .35 }),
-    lens: new THREE.MeshStandardMaterial({ color: 0x142c31, metalness: .45, roughness: .18 }),
-    light: new THREE.MeshStandardMaterial({ color: 0xdcefb6, emissive: 0xb2cc72, emissiveIntensity: 1.5 })
-  };
-  function part(parent, geo, mat, x = 0, y = 0, z = 0) { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; parent.add(m); return m; }
-  const box = (p, x, y, z, sx, sy, sz, m) => part(p, new THREE.BoxGeometry(sx, sy, sz), m, x, y, z);
-  function rod(p, a, b, radius = .045, material = mats.ivory) {
-    const from = new THREE.Vector3(...a), to = new THREE.Vector3(...b), delta = to.clone().sub(from);
-    const mesh = part(p, new THREE.CylinderGeometry(radius, radius, delta.length(), 8), material);
-    mesh.position.copy(from.add(to).multiplyScalar(.5)); mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), delta.normalize()); return mesh;
-  }
-  const rover = new THREE.Group(); rover.rotation.order = 'YXZ'; scene.add(rover);
-  box(rover, 0, 0, 0, 1.52, .48, 2.62, mats.gold);
-  box(rover, 0, .29, 0, 1.64, .12, 2.72, mats.ivory);
-  box(rover, 0, -.28, .25, 1.24, .18, 1.75, mats.dark);
-  box(rover, 0, .56, .53, 1.48, .1, 1.44, mats.ivory);
-  for (const x of [-.55, .55]) box(rover, x, .43, .53, .09, .20, 1.16, mats.dark);
-  box(rover, 0, .617, .535, 1.423, .015, 1.314, mats.panel);
-  box(rover, 0, .585, -.83, .73, .47, .57, mats.ivory);
-  rod(rover, [.42, .36, -.66], [.42, 1.87, -.66], .07);
-  box(rover, .40, 1.88, -.71, .75, .32, .35, mats.ivory);
-  for (const x of [.18, .62]) { const lens = part(rover, new THREE.CylinderGeometry(.10, .10, .08, 20), mats.lens, x, 1.89, -.918); lens.rotation.x = Math.PI / 2; }
-  // Both antennas mount to exposed deck edges, clear of the solar panel.
-  box(rover, -.79, .39, 1.28, .06, .08, .06, mats.ivory);
-  rod(rover, [-.79, .39, 1.28], [-.79, 1.60, 1.28], .023, mats.dark);
-  part(rover, new THREE.SphereGeometry(.045, 8, 6), mats.light, -.79, 1.6, 1.28);
-  const dish = part(rover, new THREE.SphereGeometry(.35, 20, 12, 0, Math.PI * 2, 0, .8), mats.ivory, -.64, .8, -.83); dish.rotation.z = .5;
-  // Front-left equipment bay: the bracket meets the cap's actual back surface.
-  box(rover, -.67, .395, -.83, .20, .09, .24, mats.ivory);
-  const dishBack = new THREE.Vector3(0, .32, 0).applyEuler(dish.rotation).add(dish.position);
-  rod(rover, [-.67, .395, -.83], dishBack.toArray(), .055, mats.dark);
-  for (const x of [-.59, .59]) box(rover, x, .10, -1.34, .21, .10, .08, mats.light);
-  rod(rover, [-.45, -.05, -1.15], [-.57, -.18, -1.9], .05);
-  rod(rover, [-.57, -.18, -1.9], [-.22, -.30, -2.05], .045);
-  box(rover, -.19, -.32, -2.04, .25, .14, .18, mats.dark);
-  const wheelGeo = new THREE.CylinderGeometry(.44, .44, .32, 24); wheelGeo.rotateZ(Math.PI / 2);
-  const wheels = WHEELS.map(p => {
-    const assembly = new THREE.Group(); assembly.position.set(p.x, -.60, p.z); rover.add(assembly);
-    const wheel = new THREE.Group(); assembly.add(wheel); part(wheel, wheelGeo, mats.rubber);
-    const hub = part(wheel, new THREE.CylinderGeometry(.21, .21, .335, 12), mats.ivory); hub.rotation.z = Math.PI / 2;
-    for (let j = 0; j < 16; j++) { const a = j * Math.PI / 8; const tread = box(wheel, 0, Math.sin(a) * .435, Math.cos(a) * .435, .36, .033, .055, mats.ivory); tread.rotation.x = -a; }
-    batchParts(wheel);
-    const arm = rod(rover, [Math.sign(p.x) * .62, -.13, p.z - .22], [p.x, -.60, p.z], .065, mats.dark);
-    return { assembly, wheel, arm, p };
-  });
-  batchParts(rover, new Set(wheels.map(w => w.arm)));
-
-  const lander = new THREE.Group(); lander.position.set(BASE.x, heightAt(BASE.x, BASE.z), BASE.z); scene.add(lander);
-  part(lander, new THREE.CylinderGeometry(1.65, 1.85, 1.4, 8), mats.gold, 0, 2.2, 0);
-  box(lander, 0, 3.05, 0, 2.2, .4, 2.1, mats.ivory);
-  for (const x of [-1, 1]) for (const z of [-1, 1]) { rod(lander, [x, 2.2, z], [x * 2.6, .18, z * 2.6], .10); part(lander, new THREE.CylinderGeometry(.48, .48, .1, 12), mats.dark, x * 2.6, .12, z * 2.6); }
-  rod(lander, [0, 3.2, 0], [0, 5.2, 0], .05); part(lander, new THREE.SphereGeometry(.12, 12, 8), mats.light, 0, 5.25, 0);
-  for (const x of [-3, 3]) { box(lander, x, 3.08, 0, 3.4, .09, 2.1, mats.panel); rod(lander, [0, 2.6, 0], [x, 3.05, 0], .07); }
-  const beacon = new THREE.Group(); beacon.position.set(TARGET.x, heightAt(TARGET.x, TARGET.z), TARGET.z); scene.add(beacon);
-  part(beacon, new THREE.CylinderGeometry(.56, .8, .5, 8), mats.gold, 0, .25, 0); rod(beacon, [0, .4, 0], [0, 3.2, 0], .055);
-  box(beacon, 0, 3.28, 0, .45, .30, .45, mats.light);
-  for (let i = 0; i < 3; i++) { const a = i * Math.PI * 2 / 3; rod(beacon, [0, 1.5, 0], [Math.sin(a) * 1.25, .05, Math.cos(a) * 1.25], .035); }
-  box(beacon, .58, 2.55, 0, 1.1, .6, .018, mats.ivory);
-  batchParts(lander); batchParts(beacon);
-  // A pale location disc remains readable against the terrain without a tall light beam.
-  const disc = part(scene, new THREE.RingGeometry(4.7, 4.78, 64), new THREE.MeshBasicMaterial({ color: 0xd7e5b2, transparent: true, opacity: .65, side: THREE.DoubleSide }));
-  disc.rotation.x = -Math.PI / 2;
+  const { rover, wheels } = createEquipment({ scene, WHEELS, BASE, TARGET, heightAt });
+  const tracks = createTracks(scene, heightAt);
+  const rings = sites.map(siteRing);
+  const disc = new THREE.Mesh(rings[0], new THREE.MeshBasicMaterial({
+    color: 0xdceab0, transparent: true, opacity: .55, depthWrite: false, side: THREE.DoubleSide,
+    forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: -2
+  }));
+  scene.add(disc);
 
   // Low mode retains a cheap ground-contact cue when real-time shadows are disabled.
   const contactCanvas = document.createElement('canvas'); contactCanvas.width = contactCanvas.height = 64;
@@ -210,60 +134,117 @@ async function init() {
     dust.visible = dustCount > 0; dustGeometry.setDrawRange(0, dustCount);
     if (dustCount) { dustGeometry.attributes.position.needsUpdate = true; dustGeometry.attributes.appearance.needsUpdate = true; }
   }
-  const coarseRocks = new THREE.IcosahedronGeometry(1, 1);
+  const coarseRocks = createRockGeometry(1);
+  let currentTier = -1;
   function applyQuality() {
     const profile = PROFILES[budget.tier], low = budget.tier === 0;
-    hiddenSuit.setDetail(!low);
-    renderer.setPixelRatio(pixelRatioFor(profile, innerWidth, innerHeight, devicePixelRatio, budget.scale));
-    renderer.shadowMap.enabled = profile.shadows;
-    if (sun.shadow.mapSize.x !== profile.shadowSize) {
-      sun.shadow.map?.dispose(); sun.shadow.map = null; sun.shadow.mapSize.set(profile.shadowSize, profile.shadowSize);
-    }
-    sun.shadow.needsUpdate = true;
-    pebbles.count = profile.pebbles; rockMesh.geometry = low ? coarseRocks : rockGeo;
+    const ratio = pixelRatioFor(profile, innerWidth, innerHeight, devicePixelRatio, budget.scale);
+    renderer.setDrawingBufferSize(innerWidth, innerHeight, ratio);
+    dustMaterial.uniforms.viewportHeight.value = innerHeight * ratio;
+    dustMaterial.uniforms.maxPointSize.value = 18 * ratio;
     rockField.setBudget(budget.scale < .7 ? 2 : profile.activeRocks); syncRocks();
-    dustField.setBudget(profile.dust); syncDust();
-    dustMaterial.uniforms.viewportHeight.value = innerHeight * renderer.getPixelRatio();
-    dustMaterial.uniforms.maxPointSize.value = 18 * renderer.getPixelRatio();
-    for (const material of [surface, rockMaterial]) { material.normalMap = low ? null : textures.normalMap; material.needsUpdate = true; }
-    contact.visible = low;
-    scene.traverse(obj => { if (obj.material) for (const material of [obj.material].flat()) material.needsUpdate = true; });
-    qualityFrames = []; qualityElapsed = 0; qualityWarmup = 2;
-  }
-  $('#quality').addEventListener('change', e => { qualityMode = e.target.value; budget.setMode(qualityMode); applyQuality(); });
-
-  const tracks = new THREE.InstancedMesh(new THREE.PlaneGeometry(.34, .20), new THREE.MeshBasicMaterial({ color: 0x333637, transparent: true, opacity: .36, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }), 1800);
-  tracks.count = 0; tracks.frustumCulled = false; scene.add(tracks); let trackIndex = 0, trackDistance = 0;
-  function markTracks(s) {
-    if (s.distance - trackDistance < .42 || s.y > heightAt(s.x, s.z) + 1.6) return;
-    trackDistance = s.distance;
-    for (const side of [-1, 1]) {
-      const x = s.x + Math.cos(s.yaw) * side * 1.03 + Math.sin(s.yaw) * 1.2;
-      const z = s.z - Math.sin(s.yaw) * side * 1.03 + Math.cos(s.yaw) * 1.2;
-      dummy.position.set(x, heightAt(x, z) + .025, z);
-      const normal = new THREE.Vector3(heightAt(x - .1, z) - heightAt(x + .1, z), .2, heightAt(x, z - .1) - heightAt(x, z + .1)).normalize();
-      dummy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal); dummy.rotateZ(s.yaw); dummy.scale.set(1, 1, 1); dummy.updateMatrix();
-      tracks.setMatrixAt(trackIndex, dummy.matrix); trackIndex = (trackIndex + 1) % 1800; tracks.count = Math.min(1800, tracks.count + 1);
+    if (currentTier !== budget.tier) {
+      hiddenSuit.setDetail(!low);
+      const changedShadows = renderer.shadowMap.enabled !== profile.shadows;
+      renderer.shadowMap.enabled = profile.shadows;
+      if (sun.shadow.mapSize.x !== profile.shadowSize) {
+        sun.shadow.map?.dispose(); sun.shadow.map = null; sun.shadow.mapSize.set(profile.shadowSize, profile.shadowSize);
+      }
+      sun.shadow.needsUpdate = true;
+      pebbles.count = profile.pebbles; rockMesh.geometry = low ? coarseRocks : rockGeo;
+      dustField.setBudget(profile.dust); syncDust();
+      contact.visible = low;
+      for (const material of [surface, rockMaterial]) material.normalMap = low ? null : textures.normalMap;
+      if (changedShadows) scene.traverse(obj => { if (obj.material) obj.material.needsUpdate = true; });
+      currentTier = budget.tier;
     }
-    tracks.instanceMatrix.needsUpdate = true;
+    qualityFrames = []; qualityElapsed = 0; qualityWarmup = 2;
   }
 
   let state = createState(), paused = false, mission = 0, dockTime = 0, completionTime = 0;
-  let cameraYaw = .28, cameraPitch = .34, cameraDistance = 12, dragging = false, pointerX = 0, pointerY = 0, lastDrag = -999;
+  const defaultView = { yaw: .30, pitch: .245, distance: 9.25 };
+  let { yaw: cameraYaw, pitch: cameraPitch, distance: cameraDistance } = defaultView;
+  let dragging = false, pointerX = 0, pointerY = 0, lastDrag = -Infinity;
   const keys = new Set(), clearKeys = () => keys.clear();
-  const look = new THREE.Vector3(), desiredCamera = new THREE.Vector3(), camTarget = new THREE.Vector3(state.x, state.y + .6, state.z);
-  const projected = new THREE.Vector3(), forward = new THREE.Vector3();
-  let noticeTimer = 0, nowSeconds = 0;
-  function notice(text, duration = 4) { $('#notice').textContent = text; $('#notice').classList.add('visible'); noticeTimer = nowSeconds + duration; }
+  const look = new THREE.Vector3(), desiredCamera = new THREE.Vector3(), camTarget = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0), planeNormal = new THREE.Vector3(0, 0, 1);
+  const local = new THREE.Vector3(), pivot = new THREE.Vector3(), link = new THREE.Vector3();
+  const oldEye = new THREE.Vector3(), oldLook = new THREE.Vector3();
+  const projected = new THREE.Vector3(), direction = new THREE.Vector3(), forward = new THREE.Vector3();
+  const updateMap = createMap($('#map'));
+  const fixed = 1 / 90;
+  let previous = 0, pending = 0, quiet = 0, accumulator = 0, uiTimer = 0, nowSeconds = 0;
+  let noticeTimer, photoMode = false, drivingView, panX = 0, panY = 0;
+  const frames = [];
+
+  // Only queue a frame for a visible scene. Skip the interval spent asleep when
+  // accumulating physics time and collecting frame samples for auto quality.
+  function wake() {
+    quiet = 0;
+    if (!pending && !paused && desktop.matches && !document.hidden) {
+      previous = 0;
+      pending = requestAnimationFrame(animate);
+    }
+  }
+  function notice(text, duration = 4) {
+    const el = $('#notice');
+    if (el.textContent !== text) el.textContent = text;
+    el.classList.add('visible');
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => el.classList.remove('visible'), duration * 1000);
+  }
   function setPause(value) {
     paused = value; clearKeys(); dragging = false;
     $('#pause-screen').hidden = !paused; $('#pause').setAttribute('aria-label', paused ? 'Resume' : 'Pause');
     $('#pause path').setAttribute('d', paused ? 'M8 5l11 7-11 7z' : 'M8 5v14M16 5v14');
+    if (pending) { cancelAnimationFrame(pending); pending = 0; }
     qualityFrames = []; qualityElapsed = 0; qualityWarmup = 2;
     if (canvas.dataset.telemetry) canvas.dataset.telemetry = JSON.stringify({ ...JSON.parse(canvas.dataset.telemetry), paused });
-    if (!value) canvas.focus({ preventScroll: true });
+    if (!value) { canvas.focus({ preventScroll: true }); wake(); }
   }
-  function reset() { const distance = state.distance; state = createState(); dustField.clear(); syncDust(); state.distance = distance; trackDistance = distance; cameraYaw = .28; cameraPitch = .34; dockTime = 0; updateCamera(1, true); updateRover(); renderer.render(scene, camera); clearKeys(); notice('Back at the landing site'); }
+  function reset() {
+    const distance = state.distance;
+    state = createState(); state.distance = distance;
+    tracks.reset(); dustField.clear(); syncDust(); clearKeys();
+    ({ yaw: cameraYaw, pitch: cameraPitch, distance: cameraDistance } = defaultView);
+    dockTime = 0; lastDrag = -Infinity;
+    canvas.focus({ preventScroll: true });
+    updateCamera(1, true); updateRover(); wake(); notice('Back at the landing site');
+  }
+  function compose() {
+    camera.setViewOffset(innerWidth, innerHeight, panX * innerWidth, panY * innerHeight, innerWidth, innerHeight);
+  }
+  function togglePhoto() {
+    photoMode = !photoMode;
+    document.body.classList.toggle('photo-mode', photoMode);
+    clearKeys(); dragging = false;
+    disc.visible = !photoMode && !!sites[mission];
+    if (photoMode) {
+      drivingView = { cameraYaw, cameraPitch, cameraDistance };
+      panX = panY = 0;
+    } else {
+      ({ cameraYaw, cameraPitch, cameraDistance } = drivingView);
+      camera.clearViewOffset();
+      updateCamera(1, true);
+    }
+    canvas.focus({ preventScroll: true }); wake();
+  }
+  function savePhoto() {
+    // Read the current frame immediately. No persistent back buffer while driving.
+    renderer.render(scene, camera);
+    canvas.toBlob(blob => {
+      if (!blob) { if (photoMode) togglePhoto(); notice('Could not save the photo.'); return; }
+      const link = document.createElement('a');
+      link.download = 'Lunar-' + Date.now() + '.png';
+      link.href = URL.createObjectURL(blob);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    }, 'image/png');
+  }
+  $('#quality').addEventListener('change', e => {
+    qualityMode = e.target.value; budget.setMode(qualityMode); applyQuality();
+    updateRover(); renderer.render(scene, camera); wake();
+  });
   $('#pause').onclick = () => setPause(!paused); $('#resume').onclick = () => setPause(false); $('#reset').onclick = reset;
   let helpWasPaused = false;
   $('#help').onclick = () => { helpWasPaused = paused; setPause(true); $('#help-dialog').showModal(); };
@@ -271,134 +252,222 @@ async function init() {
   $('#help-dialog').addEventListener('close', () => setPause(helpWasPaused));
   const drivingKeys = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'KeyR']);
   addEventListener('keydown', e => {
-    if ($('#help-dialog').open || !desktop.matches) return;
+    if ($('#help-dialog').open || !desktop.matches || e.ctrlKey || e.metaKey || e.altKey) return;
+    if ((!paused && e.code === 'KeyP') || (photoMode && e.code === 'Escape')) {
+      e.preventDefault(); if (!e.repeat) togglePhoto(); return;
+    }
+    if (photoMode) {
+      if (e.code === 'Enter') { e.preventDefault(); if (!e.repeat) savePhoto(); }
+      return;
+    }
     if (e.code === 'Escape') { e.preventDefault(); if (!e.repeat) setPause(!paused); return; }
     if (e.target instanceof HTMLButtonElement && (e.code === 'Space' || e.code === 'Enter')) return;
-    if (!drivingKeys.has(e.code)) return; e.preventDefault();
-    if (!paused) { $('#first-hint').classList.add('dismissed'); if (e.code === 'KeyR' && !e.repeat) reset(); else keys.add(e.code); }
+    if (!drivingKeys.has(e.code)) return;
+    e.preventDefault();
+    if (paused) return;
+    $('#first-hint').classList.add('dismissed');
+    if (e.code === 'KeyR') { if (!e.repeat) reset(); return; }
+    if (!e.repeat) { keys.add(e.code); wake(); }
   });
   addEventListener('keyup', e => keys.delete(e.code));
-  addEventListener('blur', () => setPause(true));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) setPause(true); });
-  desktop.addEventListener('change', () => { if (!desktop.matches) setPause(true); });
-  canvas.addEventListener('pointerdown', e => { if (paused || e.button !== 0) return; dragging = true; pointerX = e.clientX; pointerY = e.clientY; canvas.setPointerCapture(e.pointerId); canvas.focus({ preventScroll: true }); });
-  canvas.addEventListener('pointermove', e => { if (!dragging) return; cameraYaw -= (e.clientX - pointerX) * .005; cameraPitch = THREE.MathUtils.clamp(cameraPitch + (e.clientY - pointerY) * .004, .12, .9); pointerX = e.clientX; pointerY = e.clientY; lastDrag = nowSeconds; });
-  const endDrag = () => { dragging = false; lastDrag = nowSeconds; };
+  function suspend() {
+    dragging = false; clearKeys();
+    if (!photoMode) setPause(true);
+  }
+  addEventListener('blur', suspend);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) suspend(); else wake(); });
+  desktop.addEventListener('change', () => { if (!desktop.matches) suspend(); else wake(); });
+  canvas.addEventListener('pointerdown', e => {
+    if (paused || e.button !== 0) return;
+    dragging = true; pointerX = e.clientX; pointerY = e.clientY;
+    canvas.setPointerCapture(e.pointerId); canvas.focus({ preventScroll: true });
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const dx = e.clientX - pointerX, dy = e.clientY - pointerY;
+    if (photoMode && e.shiftKey) {
+      panX = THREE.MathUtils.clamp(panX - dx / innerWidth, -.45, .45);
+      panY = THREE.MathUtils.clamp(panY - dy / innerHeight, -.45, .45);
+      compose();
+    } else {
+      cameraYaw -= dx * .005;
+      cameraYaw = Math.atan2(Math.sin(cameraYaw), Math.cos(cameraYaw));
+      cameraPitch = THREE.MathUtils.clamp(cameraPitch + dy * .004, photoMode ? .01 : .12, photoMode ? 1.4 : .9);
+    }
+    pointerX = e.clientX; pointerY = e.clientY; lastDrag = performance.now(); wake();
+  });
+  const endDrag = () => { dragging = false; lastDrag = performance.now(); };
   canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
-  canvas.addEventListener('wheel', e => { e.preventDefault(); cameraDistance = THREE.MathUtils.clamp(cameraDistance + e.deltaY * .012, 6, 23); }, { passive: false });
+  canvas.addEventListener('wheel', e => {
+    if (paused) return;
+    e.preventDefault();
+    cameraDistance = THREE.MathUtils.clamp(cameraDistance + e.deltaY * .012, photoMode ? 3.6 : 6, photoMode ? 28 : 23);
+    wake();
+  }, { passive: false });
   canvas.addEventListener('contextmenu', e => e.preventDefault());
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); setPause(true); fail(new Error('WebGL context lost')); });
   canvas.addEventListener('webglcontextrestored', () => location.reload());
 
   function updateCamera(dt, snap = false) {
-    if (!dragging && nowSeconds - lastDrag > 2 && Math.abs(state.speed) > .3) cameraYaw *= Math.exp(-dt * 1.5);
+    oldEye.copy(camera.position); oldLook.copy(look);
+    if (!photoMode && !dragging && performance.now() - lastDrag > 2000 && Math.abs(state.speed) > .3) cameraYaw *= Math.exp(-dt * 1.5);
     camTarget.set(state.x, state.y + .65, state.z);
     const angle = state.yaw + cameraYaw;
     desiredCamera.set(state.x + Math.sin(angle) * cameraDistance * Math.cos(cameraPitch), state.y + .7 + Math.sin(cameraPitch) * cameraDistance, state.z + Math.cos(angle) * cameraDistance * Math.cos(cameraPitch));
-    desiredCamera.y = Math.max(desiredCamera.y, heightAt(desiredCamera.x, desiredCamera.z) + 1.3);
-    camera.position.lerp(desiredCamera, snap ? 1 : 1 - Math.exp(-dt * 5));
-    camera.position.y = Math.max(camera.position.y, heightAt(camera.position.x, camera.position.z) + 1.1);
-    look.lerp(camTarget, snap ? 1 : 1 - Math.exp(-dt * 8)); camera.lookAt(look);
+    camera.position.lerp(desiredCamera, snap ? 1 : 1 - Math.exp(-dt * (photoMode ? 12 : 5)));
+    look.lerp(camTarget, snap ? 1 : 1 - Math.exp(-dt * 8));
+    clearTerrain(look, camera.position);
+    camera.lookAt(look);
+    return camera.position.distanceToSquared(oldEye) + look.distanceToSquared(oldLook) > 1e-9;
   }
   function updateRover() {
     rover.position.set(state.x, state.y, state.z); rover.rotation.set(state.pitch, state.yaw, state.roll, 'YXZ'); rover.updateMatrixWorld(true);
-    contact.position.set(state.x, heightAt(state.x, state.z) + .04, state.z);
-    const contactNormal = new THREE.Vector3(heightAt(state.x - .1, state.z) - heightAt(state.x + .1, state.z), .2, heightAt(state.x, state.z - .1) - heightAt(state.x, state.z + .1)).normalize();
-    contact.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), contactNormal); contact.rotateZ(state.yaw);
+    if (contact.visible) {
+      contact.position.set(state.x, heightAt(state.x, state.z) + .04, state.z);
+      local.set(heightAt(state.x - .1, state.z) - heightAt(state.x + .1, state.z), .2,
+        heightAt(state.x, state.z - .1) - heightAt(state.x, state.z + .1)).normalize();
+      contact.quaternion.setFromUnitVectors(planeNormal, local); contact.rotateZ(state.yaw);
+    }
+    const cos = Math.cos(state.yaw), sin = Math.sin(state.yaw);
     const hs = contacts(state);
     wheels.forEach((w, i) => {
-      const local = rover.worldToLocal(new THREE.Vector3(state.x + Math.cos(state.yaw) * w.p.x + Math.sin(state.yaw) * w.p.z, hs[i] + .44, state.z - Math.sin(state.yaw) * w.p.x + Math.cos(state.yaw) * w.p.z));
+      local.set(state.x + cos * w.p.x + sin * w.p.z, hs[i] + .44, state.z - sin * w.p.x + cos * w.p.z);
+      rover.worldToLocal(local);
       w.assembly.position.y = THREE.MathUtils.clamp(local.y, -1, -.32);
       w.assembly.rotation.y = w.p.z < -.5 ? state.steer : w.p.z > .5 ? -state.steer * .45 : 0;
       w.wheel.rotation.x = -state.wheelAngle;
-      const a = new THREE.Vector3(Math.sign(w.p.x) * .62, -.13, w.p.z - .22), b = w.assembly.position.clone();
-      const length = b.clone().sub(a); w.arm.position.copy(a.add(b).multiplyScalar(.5)); w.arm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), length.clone().normalize()); w.arm.scale.y = length.length() / Math.hypot(w.p.x - Math.sign(w.p.x) * .62, -.47, .22);
+      pivot.set(Math.sign(w.p.x) * .62, -.13, w.p.z - .22);
+      link.subVectors(w.assembly.position, pivot);
+      w.arm.position.copy(pivot).lerp(w.assembly.position, .5);
+      w.arm.scale.y = link.length() / Math.hypot(w.p.x - pivot.x, -.47, .22);
+      w.arm.quaternion.setFromUnitVectors(up, link.normalize());
     });
     sun.target.position.set(state.x, 0, state.z); sun.position.copy(sun.target.position).add(sunOffset);
   }
 
-  const map = $('#map'), ctx = map.getContext('2d'), mapBg = document.createElement('canvas'); mapBg.width = mapBg.height = 240;
-  const bg = mapBg.getContext('2d'); bg.fillStyle = '#111b20'; bg.fillRect(0, 0, 240, 240);
-  for (let z = 0; z < 240; z += 2) for (let x = 0; x < 240; x += 2) {
-    const h = heightAt((x - 120) / .75, (z - 120) / .75), contour = Math.abs(h - Math.round(h));
-    bg.fillStyle = contour < .11 ? '#52615b' : `rgb(${22 + h * 1.2},${33 + h * 1.2},${36 + h * 1.2})`; bg.fillRect(x, z, 2, 2);
-  }
-  bg.strokeStyle = '#8ca49722'; bg.lineWidth = 1;
-  for (let i = 0; i <= 240; i += 40) { bg.beginPath(); bg.moveTo(i, 0); bg.lineTo(i, 240); bg.moveTo(0, i); bg.lineTo(240, i); bg.stroke(); }
-  function updateMap() {
-    ctx.clearRect(0, 0, 240, 240); ctx.drawImage(mapBg, 0, 0);
-    const dest = mission === 0 ? TARGET : BASE;
-    const p = o => [120 + o.x * .75, 120 + o.z * .75];
-    const [tx, tz] = p(dest), [sx, sz] = p(state);
-    ctx.strokeStyle = '#dceaac66'; ctx.setLineDash([3, 4]); ctx.beginPath(); ctx.moveTo(sx, sz); ctx.lineTo(tx, tz); ctx.stroke(); ctx.setLineDash([]);
-    ctx.fillStyle = '#deebaf'; ctx.beginPath(); ctx.arc(tx, tz, 4, 0, Math.PI * 2); ctx.fill();
-    ctx.font = '11px sans-serif'; ctx.fillText(mission === 0 ? 'A' : 'B', tx + 8, tz + 4);
-    ctx.save(); ctx.translate(sx, sz); ctx.rotate(-state.yaw); ctx.fillStyle = '#f1f3e6'; ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(4, 5); ctx.lineTo(0, 3); ctx.lineTo(-4, 5); ctx.closePath(); ctx.fill(); ctx.restore();
-    ctx.fillStyle = '#bbcdbf'; ctx.fillText('N', 116, 16);
-  }
   function missionTick(dt) {
-    const dest = mission === 0 ? TARGET : BASE, d = Math.hypot(state.x - dest.x, state.z - dest.z);
-    if (mission < 2 && d < (mission === 0 ? 7 : 9) && Math.abs(state.speed) < .45) {
-      dockTime += dt;
-      if (dockTime > 1.3) {
-        mission++; dockTime = 0;
-        if (mission === 1) { $('#mission-title').textContent = 'Lander'; notice('Survey complete. Return to the lander.', 4); }
-        else { completionTime = nowSeconds; $('#mission-title').textContent = 'Free roam'; $('#destination-distance').hidden = true; notice('Exploration complete', 3); }
+    let site = sites[mission];
+    let distance = site && Math.hypot(state.x - site.x, state.z - site.z);
+    const inside = site && distance < site.radius;
+    dockTime = inside && Math.abs(state.speed) < .45 ? dockTime + dt : 0;
+    if (dockTime > 1.3) {
+      site = sites[++mission]; dockTime = 0;
+      disc.visible = !!site;
+      if (site) {
+        disc.geometry = rings[mission];
+        distance = Math.hypot(state.x - site.x, state.z - site.z);
+        $('#mission-title').textContent = 'Lander'; notice('Survey complete. Return to the lander.');
+      } else {
+        completionTime = nowSeconds; $('#mission-title').textContent = 'Free roam';
+        $('#destination-distance').hidden = true; notice('Exploration complete', 3);
       }
-    } else dockTime = 0;
-    if (state.boundary) notice('Edge of the area. Turn back.', 1);
+      uiTimer = 1;
+    } else if (state.boundary) notice('Edge of the area. Turn back.', 1);
     else if (state.collision) notice('Reverse and go around.', 1);
-    else if (mission < 2 && d < (mission === 0 ? 7 : 9) && Math.abs(state.speed) >= .45) notice('Hold Space to stop.', 1);
-    $('#distance').textContent = Math.round(d);
-    disc.position.set(dest.x, heightAt(dest.x, dest.z) + .1, dest.z);
-    projected.set(dest.x, heightAt(dest.x, dest.z) + 4.8, dest.z);
-    forward.copy(projected).sub(camera.position); const inFront = forward.dot(camera.getWorldDirection(new THREE.Vector3())) > 0;
+    else if (inside && !dockTime) notice('Hold Space to stop.', 1);
+
+    const beacon = $('#beacon');
+    if (!site) { beacon.hidden = true; return; }
+    const m = String(Math.round(distance));
+    if ($('#distance').textContent !== m) $('#distance').textContent = m;
+    disc.material.opacity = .55 + .3 * dockTime;
+    projected.set(site.x, heightAt(site.x, site.z) + (mission ? 6.1 : 4.3), site.z);
+    forward.copy(projected).sub(camera.position);
+    const inFront = forward.dot(camera.getWorldDirection(direction)) > 0;
     projected.project(camera);
-    $('#beacon').hidden = !inFront || Math.abs(projected.x) > .94 || Math.abs(projected.y) > .80 || mission === 2;
-    $('#beacon').style.left = `${(projected.x * .5 + .5) * innerWidth}px`; $('#beacon').style.top = `${(-projected.y * .5 + .5) * innerHeight}px`;
+    beacon.hidden = !inFront || Math.abs(projected.x) > .94 || Math.abs(projected.y) > .80;
+    if (!beacon.hidden) {
+      beacon.style.left = ((projected.x * .5 + .5) * innerWidth) + 'px';
+      beacon.style.top = ((-projected.y * .5 + .5) * innerHeight) + 'px';
+    }
   }
-  function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); applyQuality(); renderer.render(scene, camera); }
-  await paintLoading();
-  addEventListener('resize', resize); resize(); updateCamera(1, true); updateRover(); updateMap(); renderer.render(scene, camera);
-  $('#loading').hidden = true; canvas.focus({ preventScroll: true });
-  let previous = performance.now(), accumulator = 0, uiTimer = 0, frames = [];
-  const fixed = 1 / 90;
-  function animate(t) {
-    requestAnimationFrame(animate);
-    const rawDt = (t - previous) / 1000; previous = t; const dt = Math.min(.08, rawDt); nowSeconds += dt;
-    if (document.hidden || !desktop.matches) return;
-    if (paused) { accumulator = 0; return; }
-    if (!paused) {
-      accumulator += dt;
-      const input = { forward: keys.has('KeyW') || keys.has('ArrowUp'), reverse: keys.has('KeyS') || keys.has('ArrowDown'), left: keys.has('KeyA') || keys.has('ArrowLeft'), right: keys.has('KeyD') || keys.has('ArrowRight'), brake: keys.has('Space') };
-      while (accumulator >= fixed) { stepDrive(state, input, fixed, collisionObjects, contactResolver); rockField.step(fixed, state); bouquet.body.step(fixed, collisionObjects); dustField.step(fixed, state); accumulator -= fixed; }
-      syncDust();
-      syncRocks();
-      hiddenSuit.group.visible = Math.hypot(state.x - hiddenSuit.group.position.x, state.z - hiddenSuit.group.position.z) < 70;
-      bouquet.sync();
-      bouquet.group.visible = Math.hypot(state.x - bouquet.body.position.x, state.z - bouquet.body.position.z) < 55;
-      updateRover(); markTracks(state); updateCamera(dt); missionTick(dt);
-    } else accumulator = 0;
-    if (nowSeconds > noticeTimer) $('#notice').classList.remove('visible');
-    if (nowSeconds > 8) $('#first-hint').classList.add('dismissed');
-    renderer.render(scene, camera);
-    if (rawDt > 0 && rawDt < .5) { frames.push(rawDt * 1000); if (frames.length > 240) frames.shift(); }
-    if (qualityMode === 'auto') {
-      if (qualityWarmup > 0) qualityWarmup -= rawDt;
-      else {
-        qualityFrames.push(rawDt * 1000); qualityElapsed += rawDt;
-        if (qualityElapsed >= 2) {
-          if (budget.observe(qualityFrames)) { qualityChanges++; applyQuality(); }
-          qualityFrames = []; qualityElapsed = 0;
-        }
+  function resize() {
+    if (!desktop.matches || !innerHeight) return;
+    camera.aspect = innerWidth / innerHeight;
+    if (photoMode) compose(); else camera.updateProjectionMatrix();
+    applyQuality();
+    if (paused) renderer.render(scene, camera); else wake();
+  }
+  function simulate(dt) {
+    accumulator += dt;
+    const input = {
+      forward: keys.has('KeyW') || keys.has('ArrowUp'), reverse: keys.has('KeyS') || keys.has('ArrowDown'),
+      left: keys.has('KeyA') || keys.has('ArrowLeft'), right: keys.has('KeyD') || keys.has('ArrowRight'), brake: keys.has('Space')
+    };
+    let bouquetMoved = false;
+    while (accumulator >= fixed) {
+      stepDrive(state, input, fixed, collisionObjects, contactResolver);
+      rockField.step(fixed, state);
+      if (bouquet.body.active || rockField.active.size) {
+        bouquet.body.step(fixed, collisionObjects); bouquetMoved = true;
       }
+      dustField.step(fixed, state);
+      tracks.markTracks(state);
+      accumulator -= fixed;
     }
-    uiTimer += dt;
-    if (uiTimer > .15) {
-      uiTimer = 0; $('#speed').textContent = (Math.abs(state.speed) * 3.6).toFixed(1);
-      updateMap(); const sorted = [...frames].sort((a, b) => a - b);
-      canvas.dataset.telemetry = JSON.stringify({ ready: true, paused, mission, x: +state.x.toFixed(2), z: +state.z.toFixed(2), speed: +state.speed.toFixed(2), distance: +state.distance.toFixed(2), pitch: +state.pitch.toFixed(3), roll: +state.roll.toFixed(3), cameraYaw: +cameraYaw.toFixed(3), cameraDistance, fps: Math.round(1000 / (frames.reduce((a, b) => a + b, 0) / frames.length)), p95Ms: +(sorted[Math.floor(sorted.length * .95)] || 0).toFixed(1), drawCalls: renderer.info.render.calls, triangles: renderer.info.render.triangles, samples: frames.length, completionTime, qualityMode, quality: PROFILES[budget.tier].name, pixelRatio: +renderer.getPixelRatio().toFixed(2), shadows: renderer.shadowMap.enabled, qualityChanges, activeRocks: rockField.active.size, rockLimit: rockField.limit, rockHits: rockField.hits, peakRocks: rockField.peak, dustParticles: dustCount, dustLimit: dustField.limit });
+    syncDust(); syncRocks();
+    hiddenSuit.group.visible = Math.hypot(state.x - hiddenSuit.group.position.x, state.z - hiddenSuit.group.position.z) < 70;
+    if (bouquetMoved) bouquet.sync();
+    bouquet.group.visible = Math.hypot(state.x - bouquet.body.position.x, state.z - bouquet.body.position.z) < 55;
+    updateRover();
+  }
+  function measure(rawDt) {
+    if (rawDt <= 0) return;
+    rawDt = Math.min(.5, rawDt);
+    frames.push(rawDt * 1000);
+    if (frames.length > 240) frames.shift();
+    if (qualityMode !== 'auto') return;
+    if (qualityWarmup > 0) { qualityWarmup -= rawDt; return; }
+    qualityFrames.push(rawDt * 1000); qualityElapsed += rawDt;
+    if (qualityElapsed >= 2) {
+      if (budget.observe(qualityFrames)) { qualityChanges++; applyQuality(); }
+      qualityFrames = []; qualityElapsed = 0;
     }
   }
-  requestAnimationFrame(animate);
+  function updateUI(idle) {
+    if (!photoMode) {
+      $('#speed').textContent = (Math.abs(state.speed) * 3.6).toFixed(1);
+      updateMap(state, mission);
+    }
+    const sorted = [...frames].sort((a, b) => a - b);
+    canvas.dataset.telemetry = JSON.stringify({
+      ready: true, paused, idle, photoMode, mission, x: +state.x.toFixed(2), z: +state.z.toFixed(2),
+      speed: +state.speed.toFixed(2), distance: +state.distance.toFixed(2), pitch: +state.pitch.toFixed(3),
+      roll: +state.roll.toFixed(3), cameraYaw: +cameraYaw.toFixed(3), cameraDistance, trackCount: tracks.mesh.count,
+      fps: frames.length ? Math.round(1000 * frames.length / frames.reduce((a, b) => a + b, 0)) : 0,
+      p95Ms: +(sorted[Math.floor(sorted.length * .95)] || 0).toFixed(1), samples: frames.length,
+      drawCalls: renderer.info.render.calls, triangles: renderer.info.render.triangles, frame: renderer.info.render.frame,
+      completionTime, qualityMode, quality: PROFILES[budget.tier].name, pixelRatio: +renderer.getPixelRatio().toFixed(2),
+      shadows: renderer.shadowMap.enabled, qualityChanges, activeRocks: rockField.active.size, rockLimit: rockField.limit,
+      rockHits: rockField.hits, peakRocks: rockField.peak, dustParticles: dustCount, dustLimit: dustField.limit
+    });
+  }
+  function animate(t) {
+    pending = 0;
+    if (paused || document.hidden || !desktop.matches) return;
+    const rawDt = previous ? (t - previous) / 1000 : 0;
+    const dt = Math.min(.08, rawDt); previous = t;
+    if (!photoMode) {
+      measure(rawDt);
+      nowSeconds += dt;
+      simulate(dt);
+    }
+    const movingCamera = updateCamera(dt);
+    if (!photoMode) missionTick(dt);
+    renderer.render(scene, camera);
+
+    // Give suspension, landing detection, dust and collisions time to finish.
+    const moving = !photoMode && (keys.size || state.speed || Math.abs(state.vy) > .001 ||
+      dustCount || rockField.active.size || bouquet.body.active || dockTime);
+    quiet = movingCamera || moving ? 0 : quiet + dt;
+    const idle = quiet > (photoMode ? .12 : .85);
+    uiTimer += dt;
+    if (!rawDt || uiTimer >= .15 || idle) { updateUI(idle); uiTimer = 0; }
+    if (!idle) pending = requestAnimationFrame(animate);
+  }
+  await paintLoading();
+  updateCamera(1, true); updateRover();
+  addEventListener('resize', resize); resize();
+  $('#loading').hidden = true; canvas.focus({ preventScroll: true });
+  setTimeout(() => $('#first-hint').classList.add('dismissed'), 8000);
 }

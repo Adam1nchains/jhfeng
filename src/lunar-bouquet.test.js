@@ -64,7 +64,7 @@ test('five roses remain lightweight, beside the suit, grounded and hidden from t
   assert.ok(meshes.reduce((n,m)=>n+(m.geometry.index?.count??m.geometry.attributes.position.count)/3,0)<12000);
   const mesh=new THREE.Mesh(geo,new THREE.MeshBasicMaterial()); mesh.position.set(rock.x,rock.y,rock.z); mesh.rotation.set(rock.rx,rock.ry,rock.rz); mesh.scale.set(rock.r,rock.r*rock.stretch*.7,rock.r*.85);mesh.updateMatrixWorld(true);
   const ray=new THREE.Raycaster(),point=new THREE.Vector3();
-  for(const geometry of [geo,new THREE.IcosahedronGeometry(1,1)]){
+  for(const geometry of [geo,createRockGeometry(1)]){
     mesh.geometry=geometry;
     const camera=new THREE.Vector3(rock.x,heightAt(rock.x,rock.z)+5.8,rock.z).addScaledVector(suit.away,-15);
     for(const m of meshes)for(let i=0;i<m.geometry.attributes.position.count;i++){

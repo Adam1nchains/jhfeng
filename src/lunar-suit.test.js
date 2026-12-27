@@ -18,7 +18,7 @@ test('the suit is concealed behind the original rock from normal front driving v
   const { rock, suit, mesh } = setup();
   assert.ok(Math.hypot(rock.x - START.x, rock.z - START.z) > 110);
   const ray = new THREE.Raycaster(), point = new THREE.Vector3(), direction = new THREE.Vector3();
-  for (const geometry of [mesh.geometry, new THREE.IcosahedronGeometry(1, 1)]) {
+  for (const geometry of [mesh.geometry, createRockGeometry(1)]) {
     mesh.geometry = geometry;
     for (const [distance, height] of [[9, 3.8], [15, 5.8], [26, 9.4]]) for (const angle of [-.18, 0, .18]) {
       const camera = new THREE.Vector3(rock.x, heightAt(rock.x, rock.z) + height, rock.z).addScaledVector(suit.away.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), angle), -distance);

@@ -3,8 +3,9 @@
 A desktop-first lunar rover experience, served directly at https://jhfeng.com/ through GitHub Pages.
 
 - WASD: drive; mouse drag / wheel: camera; Space: brake; R: reset; Esc: pause.
+- Press P to freeze the scene and hide the controls. Drag to orbit, scroll to zoom and Shift-drag to reframe. Press Enter to download a PNG. P or Esc restores the driving camera.
 - Reach the observation point, stop, then return to the lander.
-- Automatic quality starts conservatively and adapts to observed frame times.
+- Automatic quality starts conservatively and adapts to observed frame times. Resolution recovers in stages before shadows return. Once the scene settles, rendering sleeps until input or a viewport change.
 - Original rocks respond by size: small rocks bounce, medium rocks resist pushing, large rocks remain obstacles.
 - A small loading shell loads the scene only on supported desktop-sized, fine-pointer viewports.
 
